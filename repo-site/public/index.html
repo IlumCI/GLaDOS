@@ -13,6 +13,30 @@
 <meta property="og:url" content="https://repo.aperture.institute/">
 <meta property="og:image" content="https://glados.aperture.institute/img/og.png">
 <link rel="stylesheet" href="/style.css">
+<script>
+/* The theme, applied before the page paints so a reader who asked for dark
+   does not get a flash of light first. One string in localStorage: not a
+   cookie, never sent anywhere. */
+(function () {
+  try {
+    var t = localStorage.getItem('glados-theme');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (e) {}
+})();
+document.addEventListener('DOMContentLoaded', function () {
+  var b = document.querySelector('[data-theme-toggle]');
+  if (!b) return;
+  b.addEventListener('click', function () {
+    var root = document.documentElement;
+    var dark = root.getAttribute('data-theme') === 'dark' ||
+      (!root.hasAttribute('data-theme') &&
+       window.matchMedia('(prefers-color-scheme: dark)').matches);
+    var next = dark ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem('glados-theme', next); } catch (e) {}
+  });
+});
+</script>
 <link rel="icon" type="image/svg+xml" href="/img/logo.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="/img/icon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/img/icon-180.png">
@@ -28,9 +52,10 @@ pre{overflow-x:auto}
 <div id="masthead">
   <a class="mark" href="https://glados.aperture.institute/"><img src="/img/wordmark.png" alt="Aperture Institute" width="666" height="169"></a>
   <span class="sub">GLaDOS: an operating system in Rust, with a language model in the kernel</span>
+  <button class="themebtn" type="button" data-theme-toggle aria-label="Switch between the light and dark theme" title="Light or dark"><span class="tmoon" aria-hidden="true">&#9790;</span><span class="tsun" aria-hidden="true">&#9788;</span></button>
 </div>
 
-<div id="tabs"><ul><li><a href="https://glados.aperture.institute/">Summary</a></li><li><a href="https://glados.aperture.institute/download/">Download</a></li><li><a href="https://glados.aperture.institute/news/">News</a></li><li><a href="https://glados.aperture.institute/wiki/">Wiki</a></li><li class="on"><a href="/">Repository</a></li><li><a href="https://glados.aperture.institute/token/">Token</a></li><li><a href="https://github.com/IlumCI/GLaDOS" rel="noopener">Source code</a></li></ul></div>
+<div id="tabs"><ul><li><a href="https://glados.aperture.institute/">Summary</a></li><li><a href="https://glados.aperture.institute/download/">Download</a></li><li><a href="https://glados.aperture.institute/news/">News</a></li><li><a href="https://glados.aperture.institute/wiki/">Wiki</a></li><li class="on"><a href="/">Repository</a></li><li><a href="https://glados.aperture.institute/token/">Token</a></li><li class="out"><a href="https://github.com/IlumCI/GLaDOS" rel="noopener">Source code</a></li></ul></div>
 
 <div id="body">
 <div id="sidebar">

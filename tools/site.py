@@ -289,20 +289,22 @@ def masthead_html(p):
     machine speaks through and keeps the room around them cool.
     """
     home = p or "./"
-    # Since the Longhorn reskin the masthead is a window's title bar and
-    # address well rather than a band with artwork on it: the mark is the
-    # site's own logo.svg beside the organisation's name, and the tagline sits
-    # where an Explorer window shows its path. The window controls are
-    # decoration and are hidden from assistive technology.
+    # A band with the wordmark on it and the tagline beside it, which is what
+    # this was before the window reskin and what a project page wants: the
+    # publisher's mark and one sentence saying what the thing is. The switch
+    # at the right is a real control -- it changes the theme, it is in the tab
+    # order, and it keeps the choice in localStorage, which is not a cookie
+    # and carries nothing off the machine.
     return "\n".join([
         '<div id="masthead">',
-        '  <div class="titlebar"><a class="mark" href="%s"><img src="%simg/logo.svg" '
-        'alt="" width="24" height="24"><span>Aperture Institute</span></a>'
-        '<span class="ctl" aria-hidden="true"><i></i><i></i><i class="x"></i></span></div>'
-        % (home, p),
-        '  <div class="addr"><span class="orb" aria-hidden="true"></span>'
-        '<span class="sub">GLaDOS: an operating system in Rust, '
-        'with a language model in the kernel</span></div>',
+        '  <a class="mark" href="%s"><img src="%simg/wordmark.png" '
+        'alt="Aperture Institute" width="666" height="169"></a>' % (home, p),
+        '  <span class="sub">GLaDOS: an operating system in Rust, '
+        'with a language model in the kernel</span>',
+        '  <button class="themebtn" type="button" data-theme-toggle '
+        'aria-label="Switch between the light and dark theme" title="Light or dark">'
+        '<span class="tmoon" aria-hidden="true">&#9790;</span>'
+        '<span class="tsun" aria-hidden="true">&#9788;</span></button>',
         '</div>',
     ])
 
@@ -367,7 +369,11 @@ def nav_html(p, relpath):
         on = ' class="on"' if href == here else ""
         items.append("<li%s>%s</li>"
                      % (on, a(p + href if href != "./" else (p or "./"), label)))
-    items.append("<li>%s</li>" % a(REPO, "Source code", ' rel="noopener"'))
+    # The link out to the repository is the one tab that leaves the site, so
+    # it carries the accent rather than sitting in the row pretending to be
+    # one of the pages. A tab that looks like a tab and goes somewhere else
+    # is a small lie; a tab that is visibly the accent is not.
+    items.append('<li class="out">%s</li>' % a(REPO, "Source code", ' rel="noopener"'))
     return '<div id="tabs"><ul>%s</ul></div>' % "".join(items)
 
 
@@ -474,8 +480,6 @@ def footer_html(p, rel):
     updated = date_of(rel) if rel else ""
     return "\n".join([
         '<div id="footer">',
-        '  <a class="start" href="%s" aria-hidden="true" tabindex="-1">'
-        '<img src="%simg/logo.svg" alt="" width="30" height="30"></a>' % (p or "./", p),
         '  <p>GLaDOS, Aperture Science and Portal are properties of Valve '
         'Corporation. This project is independent and is not affiliated with, '
         'endorsed by, or connected to Valve in any way.</p>',
@@ -524,6 +528,67 @@ def pages():
                 yield full, os.path.relpath(full, DOCS).replace("\\", "/")
 
 
+# --- the theme switch ----------------------------------------------------
+#
+# Two ways to arrive at the dark theme: the operating system asks for it and
+# the reader asks for it. The first is one media query. The second needs a
+# preference stored somewhere, and the only place that does not follow the
+# reader around is their own browser -- localStorage, which is not a cookie,
+# is never sent, and holds one string.
+#
+# The choice is applied by a script in the head rather than at the foot,
+# because a reader who asked for dark and got a page of light first would see
+# the flash and conclude the switch does not work.
+#
+# The footer of every page says there are no cookies, no analytics and no
+# telemetry, and that sentence is worth more than a control the operating
+# system already provides -- so the switch stores a preference and nothing
+# else, and says so where the button is.
+
+THEME_MARK = "<!--theme-->"
+
+
+def theme_html():
+    """The two scripts the theme switch needs, in the head."""
+    return "\n".join([
+        "<script>",
+        "(function () {",
+        "  try {",
+        "    var t = localStorage.getItem('glados-theme');",
+        "    if (t === 'light' || t === 'dark')",
+        "      document.documentElement.setAttribute('data-theme', t);",
+        "  } catch (e) {}",
+        "})();",
+        "</script>",
+        "<script>",
+        "document.addEventListener('DOMContentLoaded', function () {",
+        "  var b = document.querySelector('[data-theme-toggle]');",
+        "  if (!b) return;",
+        "  b.addEventListener('click', function () {",
+        "    var root = document.documentElement;",
+        "    var dark = root.getAttribute('data-theme') === 'dark' ||",
+        "      (!root.hasAttribute('data-theme') &&",
+        "       window.matchMedia('(prefers-color-scheme: dark)').matches);",
+        "    var next = dark ? 'light' : 'dark';",
+        "    root.setAttribute('data-theme', next);",
+        "    try { localStorage.setItem('glados-theme', next); } catch (e) {}",
+        "  });",
+        "});",
+        "</script>",
+    ])
+
+
+def insert_theme(text):
+    """Put the theme scripts in the head, once, whatever the file looked like."""
+    block = "%s\n%s\n<!--/theme-->\n" % (THEME_MARK, theme_html())
+    if "<!--/theme-->" in text:
+        return re.sub(r"<!--theme-->.*?<!--/theme-->\n", lambda m: block,
+                      text, count=1, flags=re.S)
+    if "</head>" in text:
+        return text.replace("</head>", block + "</head>", 1)
+    return text
+
+
 def current(releases):
     """The release the site should present as the current one.
 
@@ -570,6 +635,7 @@ def build_chrome(releases):
             text, ok = replace_region(text, name, new)
             if not ok:
                 missed.append("%s: %s" % (rl, name))
+        text = insert_theme(text)
         if text != orig:
             with open(full, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
