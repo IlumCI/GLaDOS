@@ -29,6 +29,32 @@
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"GLaDOS","item":"https://glados.aperture.institute/"},{"@type":"ListItem","position":2,"name":"Download","item":"https://glados.aperture.institute/download/"}]}</script>
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"HowTo","name":"Run GLaDOS in VirtualBox","description":"Boot the GLaDOS ISO in VirtualBox. The two settings that matter are skipping unattended installation and enabling EFI, which is off by default.","totalTime":"PT10M","step":[{"@type":"HowToStep","name":"Create the machine","text":"Machine, New. Name it, set Type to Other and Version to Other/Unknown (64-bit), and select the downloaded ISO as the ISO Image."},{"@type":"HowToStep","name":"Skip unattended installation","text":"Tick Skip Unattended Installation. Without it VirtualBox tries to auto-install a guest operating system it thinks is on the disc, and there is not one."},{"@type":"HowToStep","name":"Give it memory","text":"At least 2048 MB for the Qwen3-0.6B image, 5120 MB for the 2B images and 8192 MB for the 32k variant. The weights are read into memory before the firmware hands over."},{"@type":"HowToStep","name":"Enable EFI","text":"Settings, System, Motherboard tab, Extended Features, tick Enable EFI (special OSes only). This is the step people get stuck on: GLaDOS is a UEFI application and VirtualBox boots BIOS by default, which reports no bootable medium."},{"@type":"HowToStep","name":"Start it","text":"Start the machine and watch the boot log."}]}</script>
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Can I run GLaDOS without installing it on a real computer?","acceptedAnswer":{"@type":"Answer","text":"Yes, and it is the recommended way to try it. VirtualBox and QEMU both run it, and neither touches your disk. The only requirement is that the virtual machine boots UEFI rather than BIOS, which is one checkbox in VirtualBox and a pair of pflash drives in QEMU."}},{"@type":"Question","name":"Why does my virtual machine say no bootable medium?","acceptedAnswer":{"@type":"Answer","text":"Almost always because the machine is booting BIOS rather than UEFI. GLaDOS is a UEFI application: there is no BIOS boot path at all. In VirtualBox the setting is Settings, System, Motherboard, Enable EFI (special OSes only), and it is off by default."}},{"@type":"Question","name":"Is the GLaDOS ISO free?","acceptedAnswer":{"@type":"Answer","text":"Free to download and free to run. The source is published under all-rights-reserved, which means you are welcome to read it. Redistributing it or building derivatives from it needs asking."}},{"@type":"Question","name":"Will it damage my computer or my files?","acceptedAnswer":{"@type":"Answer","text":"Booted from the ISO it installs nothing and writes nothing. NVMe writes are locked at boot and only unlock if the driver finds a disk region explicitly set aside for it, and every error path locks them again. The one step that does destroy data is flashing a USB stick or an external SSD, which erases that device completely."}},{"@type":"Question","name":"Which image should I take?","acceptedAnswer":{"@type":"Answer","text":"The Qwen3-0.6B one, on 2 GB of RAM. The 2B images want 5 GB, and 8 GB for the 32k variant. Those two carry the same weights and differ in one four-byte field, which is how much conversation fits before the cache starts recycling its oldest turns."}},{"@type":"Question","name":"How do I get the newest version?","acceptedAnswer":{"@type":"Answer","text":"The releases page always lists the newest first. There is no fixed latest URL for an individual image because the filename carries the version, so a one-line command that asks the GitHub API for the newest asset is given on the download page."}},{"@type":"Question","name":"Why does it need Secure Boot disabled?","acceptedAnswer":{"@type":"Answer","text":"Because the kernel is not signed by a key your firmware trusts. Getting one would mean going through a Microsoft-signed shim, which is a matter of distribution and paperwork. This applies to real hardware; VirtualBox and QEMU with plain OVMF do not enforce it."}},{"@type":"Question","name":"How fast is the model?","acceptedAnswer":{"@type":"Answer","text":"Generation is bound by memory bandwidth, so each token costs roughly one pass over the weights. That puts the 2B images about three times slower per token than the 0.6B one. In a virtual machine, enable hardware acceleration or it will be far slower than that: emulating the instructions rather than running them costs about two orders of magnitude."}},{"@type":"Question","name":"Does it send anything anywhere?","acceptedAnswer":{"@type":"Answer","text":"No. There is no telemetry and no network activity at all unless you type a command that causes some. There is an updater, and it runs only when you ask it to: nothing checks for a new version on its own, at boot or on a timer. The model runs locally because there is nowhere else for it to run."}}]}</script>
+<!--theme-->
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('glados-theme');
+    if (t === 'light' || t === 'dark')
+      document.documentElement.setAttribute('data-theme', t);
+  } catch (e) {}
+})();
+</script>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  var b = document.querySelector('[data-theme-toggle]');
+  if (!b) return;
+  b.addEventListener('click', function () {
+    var root = document.documentElement;
+    var dark = root.getAttribute('data-theme') === 'dark' ||
+      (!root.hasAttribute('data-theme') &&
+       window.matchMedia('(prefers-color-scheme: dark)').matches);
+    var next = dark ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem('glados-theme', next); } catch (e) {}
+  });
+});
+</script>
+<!--/theme-->
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -36,13 +62,14 @@
 
 <!--masthead-->
 <div id="masthead">
-  <div class="titlebar"><a class="mark" href="../"><img src="../img/logo.svg" alt="" width="24" height="24"><span>Aperture Institute</span></a><span class="ctl" aria-hidden="true"><i></i><i></i><i class="x"></i></span></div>
-  <div class="addr"><span class="orb" aria-hidden="true"></span><span class="sub">GLaDOS: an operating system in Rust, with a language model in the kernel</span></div>
+  <a class="mark" href="../"><img src="../img/wordmark.png" alt="Aperture Institute" width="666" height="169"></a>
+  <span class="sub">GLaDOS: an operating system in Rust, with a language model in the kernel</span>
+  <button class="themebtn" type="button" data-theme-toggle aria-label="Switch between the light and dark theme" title="Light or dark"><span class="tmoon" aria-hidden="true">&#9790;</span><span class="tsun" aria-hidden="true">&#9788;</span></button>
 </div>
 <!--/masthead-->
 
 <!--bar-->
-<div id="tabs"><ul><li><a href="../">Summary</a></li><li class="on"><a href="../download/">Download</a></li><li><a href="../news/">News</a></li><li><a href="../wiki/">Wiki</a></li><li><a href="../screenshots/">Screenshots</a></li><li><a href="../archive/">Archive</a></li><li><a href="../token/">Token</a></li><li><a href="../pool/">Pool</a></li><li><a href="https://github.com/IlumCI/GLaDOS" rel="noopener">Source code</a></li></ul></div>
+<div id="tabs"><ul><li><a href="../">Summary</a></li><li class="on"><a href="../download/">Download</a></li><li><a href="../news/">News</a></li><li><a href="../wiki/">Wiki</a></li><li><a href="../screenshots/">Screenshots</a></li><li><a href="../archive/">Archive</a></li><li><a href="../token/">Token</a></li><li><a href="../pool/">Pool</a></li><li class="out"><a href="https://github.com/IlumCI/GLaDOS" rel="noopener">Source code</a></li></ul></div>
 <!--/bar-->
 
 <div id="body">
@@ -50,7 +77,7 @@
 <div id="sidebar">
 <div class="box"><div class="t">Latest release</div><div class="bd"><table class="facts"><tr><td>Version</td><td>1.4.5</td></tr><tr><td>Released</td><td>2026-11-18</td></tr><tr><td>Images</td><td>4</td></tr></table><ul><li><a href="../download/">Download</a></li><li><a href="https://github.com/IlumCI/GLaDOS/releases/tag/v1.4.5">Release notes</a></li></ul></div></div>
 <div class="box"><div class="t">Project information</div><div class="bd"><table class="facts"><tr><td>Development status</td><td>3 - Alpha</td></tr><tr><td>Environment</td><td>Console, framebuffer</td></tr><tr><td>Intended audience</td><td>Developers, science/research</td></tr><tr><td>Licence</td><td>Other/proprietary, all rights reserved</td></tr><tr><td>Natural language</td><td>English</td></tr><tr><td>Operating system</td><td>x86-64 UEFI, bare metal</td></tr><tr><td>Programming language</td><td>Rust, Python</td></tr><tr><td>Topic</td><td>Operating systems, kernels, artificial intelligence</td></tr></table></div></div>
-<div class="box"><div class="t">Statistics</div><div class="bd"><table class="facts"><tr><td>Registered</td><td>2026-09-01</td></tr><tr><td>Releases</td><td>20</td></tr><tr><td>Downloads</td><td>656</td></tr><tr><td>Source</td><td>198 files, ~132,000 lines</td></tr></table></div></div>
+<div class="box"><div class="t">Statistics</div><div class="bd"><table class="facts"><tr><td>Registered</td><td>2026-08-14</td></tr><tr><td>Releases</td><td>25</td></tr><tr><td>Downloads</td><td>964</td></tr><tr><td>Source</td><td>198 files, ~132,000 lines</td></tr></table></div></div>
 <div class="box"><div class="t">Developers</div><div class="bd"><table class="facts"><tr><td>IlumCI</td><td>project admin, developer</td></tr></table></div></div>
 <div class="box"><div class="t">Documentation</div><div class="bd"><ul><li><a href="../wiki/glados-os.html">GLaDOS OS</a></li><li><a href="../wiki/kernel.html">The kernel</a></li><li><a href="../wiki/model.html">The model</a></li><li><a href="../wiki/agent.html">The agent</a></li><li><a href="../wiki/rsi.html">Self-improvement</a></li><li><a href="../wiki/aiksi.html">Aiksi, the language</a></li><li><a href="../wiki/">All 18 articles</a></li></ul></div></div>
 </div>
@@ -377,7 +404,6 @@ sudo dd if=glados-1.4.5.iso of=/dev/sdX bs=4M status=progress oflag=sync</code><
 
 <!--footer-->
 <div id="footer">
-  <a class="start" href="../" aria-hidden="true" tabindex="-1"><img src="../img/logo.svg" alt="" width="30" height="30"></a>
   <p>GLaDOS, Aperture Science and Portal are properties of Valve Corporation. This project is independent and is not affiliated with, endorsed by, or connected to Valve in any way.</p>
   <p>Copyright 2026. All rights reserved. The source is published so it can be read; redistribution and derivatives need asking. What is not ours -- two vendored font crates, two typefaces, Intel's register layouts and Wi-Fi firmware, and the diagrams -- is listed on <a href="../credits.html">the credits page</a>.</p>
   <p>No cookies, no analytics, no telemetry of any kind. Last updated 2026-11-18.</p>
