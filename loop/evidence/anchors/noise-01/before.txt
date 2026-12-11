@@ -1,0 +1,20 @@
+[rail] v1
+video.rect 104.000 us lower
+video.draw 1855.000 us lower
+video.present 216.000 us lower
+video.fill_present 316.000 us lower
+video.console 155.000 us lower
+video.cursor_move 15.000 us lower
+video.idle_turn 93.000 us lower
+video.small_damage 193.000 us lower
+video.window_move 1635.000 us lower
+core.new 40.000 ns lower
+core.step 14380.000 ps lower
+core.vote 5006.000 ns lower
+core.vote_walk 4740.000 ns lower
+ai.matmul 18.460 gflops higher
+ai.bpb absent mbits lower  -- no checkpoint, or too little history to read
+ai.answer absent mbits lower  -- no checkpoint, or no question fits the window
+smp.one_core 6141.000 mbs higher
+smp.all_cores 35209.000 mbs higher
+[rail] end
