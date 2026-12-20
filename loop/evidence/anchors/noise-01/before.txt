@@ -1,20 +1,20 @@
 [rail] v1
-video.rect 136.000 us lower
-video.draw 1522.000 us lower
-video.present 278.000 us lower
-video.fill_present 416.000 us lower
-video.console 139.000 us lower
-video.cursor_move 31.000 us lower
-video.idle_turn 84.000 us lower
-video.small_damage 169.000 us lower
-video.window_move 1099.000 us lower
-core.new 71.000 ns lower
-core.step 11520.000 ps lower
-core.vote 4980.000 ns lower
-core.vote_walk 4695.000 ns lower
-ai.matmul 15.286 gflops higher
+video.rect 233.000 us lower
+video.draw 2432.000 us lower
+video.present 328.000 us lower
+video.fill_present 551.000 us lower
+video.console 219.000 us lower
+video.cursor_move 15.000 us lower
+video.idle_turn 105.000 us lower
+video.small_damage 258.000 us lower
+video.window_move 1764.000 us lower
+core.new 80.000 ns lower
+core.step 25646.000 ps lower
+core.vote 7727.000 ns lower
+core.vote_walk 7268.000 ns lower
+ai.matmul 10.987 gflops higher
 ai.bpb absent mbits lower  -- no checkpoint, or too little history to read
 ai.answer absent mbits lower  -- no checkpoint, or no question fits the window
-smp.one_core 6055.000 mbs higher
-smp.all_cores 37936.000 mbs higher
+smp.one_core 5592.000 mbs higher
+smp.all_cores 35339.000 mbs higher
 [rail] end
