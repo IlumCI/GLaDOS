@@ -119,6 +119,26 @@ pub fn resolve_path(path: &str) -> String {
     show(&path_of(path))
 }
 
+// Keep the persistent credentials and the maker's shared guest handoff
+// private, including the guest overlay's version of the cloud key.
+const PRIVATE_PATHS: &[&str] = &[
+    crate::linux::netctl::KNOWN,
+    crate::ai::maker::CLOUD_KEY,
+    "/linux/root/etc/maker/cloud.key",
+    crate::ai::maker::CLOUD_HANDOFF_KEY,
+];
+
+/// Compare canonical path components. Content summaries also need to
+/// exclude ancestors: their hashes and stats may depend on a private child.
+fn protects(path: &[String], summary: bool) -> bool {
+    PRIVATE_PATHS.iter().any(|private| {
+        let parts = private[1..].split('/');
+        let len = parts.clone().count();
+        (summary || path.len() >= len)
+            && path.iter().zip(parts).all(|(part, secret)| part == secret)
+    })
+}
+
 /// Whether an applet can change persistent content, or `None` if there is no
 /// such applet.
 ///
@@ -509,7 +529,17 @@ fn err(msg: &str) {
 /// Returns false if `cmd` is not an applet, so the shell can fall through to
 /// the language interpreter.
 pub fn dispatch(cmd: &str, rest: &str) -> bool {
-    if !is_applet(cmd) {
+    dispatch_in_view(cmd, rest, false)
+}
+
+/// A read-only applet is not necessarily safe to run on the sandbox view.
+pub fn sandbox_applet(cmd: &str) -> bool {
+    matches!(cmd, "sysbox" | "pwd" | "ls" | "cd" | "tree" | "cat" | "stat"
+        | "hash" | "same" | "du" | "find")
+}
+
+pub fn dispatch_in_view(cmd: &str, rest: &str, sandbox: bool) -> bool {
+    if !is_applet(cmd) || (sandbox && !sandbox_applet(cmd)) {
         return false;
     }
     if !is_ready() {
@@ -524,15 +554,15 @@ pub fn dispatch(cmd: &str, rest: &str) -> bool {
         "pwd" => {
             with(|s| kprintln!("  {}", show(&s.cwd)));
         }
-        "ls" => cmd_ls(a1),
-        "cd" => cmd_cd(a1),
-        "tree" => cmd_tree(a1),
-        "cat" => cmd_cat(a1),
-        "stat" => cmd_stat(a1),
-        "hash" => cmd_hash(a1),
-        "same" => cmd_same(a1, a2),
-        "du" => cmd_du(a1),
-        "find" => cmd_find(rest.trim()),
+        "ls" => cmd_ls(a1, sandbox),
+        "cd" => cmd_cd(a1, sandbox),
+        "tree" => cmd_tree(a1, sandbox),
+        "cat" => cmd_cat(a1, sandbox),
+        "stat" => cmd_stat(a1, sandbox),
+        "hash" => cmd_hash(a1, sandbox),
+        "same" => cmd_same(a1, a2, sandbox),
+        "du" => cmd_du(a1, sandbox),
+        "find" => cmd_find(rest.trim(), sandbox),
         "mkdir" => cmd_mkdir(a1),
         "write" => cmd_write(a1, rest),
         "rm" => cmd_rm(a1),
@@ -1224,12 +1254,19 @@ pub fn fetch(r: &cas::ChunkRef) -> Option<Vec<u8>> {
 }
 
 pub fn read_blob(path: &str) -> Option<Vec<u8>> {
+    read_blob_in_view(path, false)
+}
+
+pub fn read_blob_in_view(path: &str, sandbox: bool) -> Option<Vec<u8>> {
     // Resolved under the namespace borrow and fetched outside it. Nothing in
     // `stored` touches `BOX`, so nesting would be safe today -- and a read
     // path holding the namespace across a disk command is a shape this file
     // has no lock to make safe tomorrow.
     let found = with(|s| {
         let p = parse(&s.cwd, path);
+        if sandbox && protects(&p, false) {
+            return None;
+        }
         match tree::resolve(&s.root, &p) {
             Some(Node::Blob(b)) => Some(Ok(b.clone())),
             Some(Node::Away(r)) => Some(Err(*r)),
@@ -1242,6 +1279,14 @@ pub fn read_blob(path: &str) -> Option<Vec<u8>> {
         Some(Err(r)) => fetch(&r),
         None => None,
     }
+}
+
+pub fn sandbox_exists(path: &str) -> bool {
+    with(|s| {
+        let p = parse(&s.cwd, path);
+        !protects(&p, false) && tree::resolve(&s.root, &p).is_some()
+    })
+    .unwrap_or(false)
 }
 
 /// Detach a name. The content stays addressable, as everywhere else.
@@ -1410,14 +1455,27 @@ pub fn edit_attr(path: &str, f: impl FnOnce(&mut tree::Attr, bool)) -> bool {
 /// Entry names directly under `path`, in sorted order. Empty if it is missing
 /// or is a file.
 pub fn children(path: &str) -> Vec<String> {
+    children_in_view(path, false).unwrap_or_default()
+}
+
+pub fn children_in_view(path: &str, sandbox: bool) -> Option<Vec<String>> {
     with(|s| {
-        let p = parse(&s.cwd, path);
-        match tree::resolve(&s.root, &p) {
-            Some(Node::Dir(es)) => es.iter().map(|e| e.name.clone()).collect(),
-            _ => Vec::new(),
+        let mut p = parse(&s.cwd, path);
+        if sandbox && protects(&p, false) {
+            return None;
         }
+        let Some(Node::Dir(es)) = tree::resolve(&s.root, &p) else { return None };
+        if !sandbox {
+            return Some(es.iter().map(|e| e.name.clone()).collect());
+        }
+        Some(es.iter().filter_map(|e| {
+            p.push(e.name.clone());
+            let hidden = protects(&p, false);
+            p.pop();
+            (!hidden).then(|| e.name.clone())
+        }).collect())
     })
-    .unwrap_or_default()
+    .flatten()
 }
 
 // --- selftest -----------------------------------------------------------
@@ -1448,6 +1506,24 @@ pub fn selftest() -> bool {
     }
 
     let mut ok = true;
+
+    // Synthetic contents only: the live namespace may hold real credentials.
+    {
+        let cwd = path_of("/etc/net");
+        ok &= check(
+            "sandbox read paths are normalized and only whole components match",
+            protects(&parse(&cwd, "../net//./known"), false)
+                && !protects(&parse(&cwd, "known-public"), false)
+                && !protects(&cwd, false)
+                && protects(&cwd, true),
+        );
+        let mut n = tree_with(crate::linux::netctl::KNOWN, b"fixture");
+        let _ = tree::put(&mut n, &path_of("/public"), Node::Blob(b"fixture".to_vec()));
+        let (mut operator, mut sandbox, mut skipped) = (0, 0, 0);
+        find_walk(&n, &mut Vec::new(), "fixture", &mut operator, &mut skipped, false);
+        find_walk(&n, &mut Vec::new(), "fixture", &mut sandbox, &mut skipped, true);
+        ok &= check("sandbox find searches public bodies and skips private bodies", operator == 2 && sandbox == 1);
+    }
 
     // Attributes, and the promise that they cost no existing tree its address.
     // The golden value was computed from the hashing rule in Python before
@@ -1781,9 +1857,12 @@ fn list_applets() {
 
 // --- read-only applets --------------------------------------------------
 
-fn cmd_ls(arg: &str) {
+fn cmd_ls(arg: &str, sandbox: bool) {
     with(|s| {
         let p = parse(&s.cwd, arg);
+        if sandbox && protects(&p, false) {
+            return err("path is outside the sandbox's read view");
+        }
         match tree::resolve(&s.root, &p) {
             None => err("no such path"),
             Some(Node::Blob(b)) => {
@@ -1798,15 +1877,26 @@ fn cmd_ls(arg: &str) {
                     kprintln!("  (empty)");
                     return;
                 }
+                let mut at = p;
                 for e in es {
+                    at.push(e.name.clone());
+                    let hidden = sandbox && protects(&at, false);
+                    let hide_hash = sandbox && protects(&at, true);
+                    at.pop();
+                    if hidden {
+                        continue;
+                    }
                     let (name, child) = (&e.name, &e.node);
-                    let h = tree::content_hash(child);
-                    let hx = tree::short(&h);
+                    let hx = if hide_hash { [b'-'; 12] } else { tree::short(&tree::content_hash(child)) };
                     let hx = core::str::from_utf8(&hx).unwrap_or("?");
                     match child {
                         Node::Dir(inner) => {
                             console::set_color(LTCYAN);
-                            kprintln!("  {}  {:>8}  {}/", hx, inner.len(), name);
+                            if hide_hash {
+                                kprintln!("  {}  {:>8}  {}/", hx, "-", name);
+                            } else {
+                                kprintln!("  {}  {:>8}  {}/", hx, inner.len(), name);
+                            }
                         }
                         Node::Blob(b) => {
                             console::set_color(WHITE);
@@ -1828,7 +1918,7 @@ fn cmd_ls(arg: &str) {
     });
 }
 
-fn cmd_cd(arg: &str) {
+fn cmd_cd(arg: &str, sandbox: bool) {
     with(|s| {
         let target = if arg == "-" {
             s.prev.clone()
@@ -1837,6 +1927,9 @@ fn cmd_cd(arg: &str) {
         } else {
             parse(&s.cwd, arg)
         };
+        if sandbox && protects(&target, false) {
+            return err("no such path");
+        }
         match tree::resolve(&s.root, &target) {
             Some(Node::Dir(_)) => {
                 s.prev = core::mem::replace(&mut s.cwd, target);
@@ -1848,27 +1941,35 @@ fn cmd_cd(arg: &str) {
     });
 }
 
-fn cmd_tree(arg: &str) {
+fn cmd_tree(arg: &str, sandbox: bool) {
     with(|s| {
-        let p = parse(&s.cwd, arg);
+        let mut p = parse(&s.cwd, arg);
+        if sandbox && protects(&p, false) {
+            return err("path is outside the sandbox's read view");
+        }
         match tree::resolve(&s.root, &p) {
             None => err("no such path"),
             Some(n) => {
                 kprintln!("  {}", show(&p));
-                walk_tree(n, 1);
+                walk_tree(n, &mut p, 1, sandbox);
                 console::set_color(LTGRAY);
             }
         }
     });
 }
 
-fn walk_tree(n: &Node, depth: usize) {
+fn walk_tree(n: &Node, at: &mut Vec<String>, depth: usize, sandbox: bool) {
     if depth > tree::MAX_DEPTH {
         return;
     }
     if let Node::Dir(es) = n {
         for e in es {
             let (name, child) = (&e.name, &e.node);
+            at.push(e.name.clone());
+            if sandbox && protects(at, false) {
+                at.pop();
+                continue;
+            }
             let mut pad = String::new();
             for _ in 0..depth {
                 pad.push_str("  ");
@@ -1877,33 +1978,37 @@ fn walk_tree(n: &Node, depth: usize) {
                 Node::Dir(_) => {
                     console::set_color(LTCYAN);
                     kprintln!("  {}{}/", pad, name);
-                    walk_tree(child, depth + 1);
+                    walk_tree(child, at, depth + 1, sandbox);
                 }
                 other => {
                     console::set_color(if matches!(other, Node::Away(_)) { LTGRAY } else { WHITE });
                     kprintln!("  {}{}  ({} B)", pad, name, other.blob_len().unwrap_or(0));
                 }
             }
+            at.pop();
         }
     }
 }
 
-fn cmd_cat(arg: &str) {
+fn cmd_cat(arg: &str, sandbox: bool) {
     // The kind under the borrow, the body outside it. `read_blob` would do
     // both in one call and cannot say *why* it answered nothing, which is a
     // distinction `cat` owes the operator -- a directory, a missing path and a
     // body that would not read back are three different problems.
     let kind = with(|s| {
         let p = parse(&s.cwd, arg);
-        tree::resolve(&s.root, &p).map(|n| n.is_dir())
+        if sandbox && protects(&p, false) {
+            return None;
+        }
+        tree::resolve(&s.root, &p).map(|n| (n.is_dir(), show(&p)))
     })
     .flatten();
-    match kind {
+    let path = match kind {
         None => return err("no such path"),
-        Some(true) => return err("that is a directory"),
-        Some(false) => {}
-    }
-    match read_blob(arg) {
+        Some((true, _)) => return err("that is a directory"),
+        Some((false, path)) => path,
+    };
+    match read_blob_in_view(&path, sandbox) {
         None => err("that body is on disk and would not read back"),
         Some(b) => {
             for line in b.split(|&c| c == b'\n') {
@@ -1913,9 +2018,12 @@ fn cmd_cat(arg: &str) {
     }
 }
 
-fn cmd_stat(arg: &str) {
+fn cmd_stat(arg: &str, sandbox: bool) {
     with(|s| {
         let p = parse(&s.cwd, arg);
+        if sandbox && protects(&p, true) {
+            return err("path is outside the sandbox's read view");
+        }
         match tree::resolve(&s.root, &p) {
             None => err("no such path"),
             Some(n) => {
@@ -1933,8 +2041,11 @@ fn cmd_stat(arg: &str) {
                 if st.away > 0 {
                     kprintln!("  resident {} of {} file(s)", st.files - st.away, st.files);
                 }
-                let stored = with_store_lookup(&h);
-                kprintln!("  on disk  {}", if stored { "yes" } else { "not since last snap" });
+                if !sandbox {
+                    // The store index covers private files and snapshot history too.
+                    let stored = with_store_lookup(&h);
+                    kprintln!("  on disk  {}", if stored { "yes" } else { "not since last snap" });
+                }
             }
         }
     });
@@ -1944,9 +2055,12 @@ fn with_store_lookup(h: &tree::Hash) -> bool {
     unsafe { BOX.get().as_ref().map(|s| s.written.get(h).is_some()).unwrap_or(false) }
 }
 
-fn cmd_hash(arg: &str) {
+fn cmd_hash(arg: &str, sandbox: bool) {
     with(|s| {
         let p = parse(&s.cwd, arg);
+        if sandbox && protects(&p, true) {
+            return err("path is outside the sandbox's read view");
+        }
         match tree::resolve(&s.root, &p) {
             None => err("no such path"),
             Some(n) => {
@@ -1962,7 +2076,7 @@ fn cmd_hash(arg: &str) {
     });
 }
 
-fn cmd_same(a: &str, b: &str) {
+fn cmd_same(a: &str, b: &str, sandbox: bool) {
     if a.is_empty() || b.is_empty() {
         err("usage: same <a> <b>");
         return;
@@ -1970,6 +2084,9 @@ fn cmd_same(a: &str, b: &str) {
     with(|s| {
         let pa = parse(&s.cwd, a);
         let pb = parse(&s.cwd, b);
+        if sandbox && (protects(&pa, true) || protects(&pb, true)) {
+            return err("path is outside the sandbox's read view");
+        }
         match (tree::resolve(&s.root, &pa), tree::resolve(&s.root, &pb)) {
             (Some(na), Some(nb)) => {
                 // One comparison, whatever is underneath. A thousand files
@@ -1988,9 +2105,12 @@ fn cmd_same(a: &str, b: &str) {
     });
 }
 
-fn cmd_du(arg: &str) {
+fn cmd_du(arg: &str, sandbox: bool) {
     with(|s| {
         let p = parse(&s.cwd, arg);
+        if sandbox && protects(&p, true) {
+            return err("path is outside the sandbox's read view");
+        }
         match tree::resolve(&s.root, &p) {
             None => err("no such path"),
             Some(n) => {
@@ -2022,7 +2142,7 @@ fn cmd_du(arg: &str) {
     });
 }
 
-fn cmd_find(needle: &str) {
+fn cmd_find(needle: &str, sandbox: bool) {
     if needle.is_empty() {
         err("usage: find <text>");
         return;
@@ -2030,7 +2150,7 @@ fn cmd_find(needle: &str) {
     with(|s| {
         let mut hits = 0u32;
         let mut skipped = 0u32;
-        find_walk(&s.root, &mut Vec::new(), needle, &mut hits, &mut skipped);
+        find_walk(&s.root, &mut Vec::new(), needle, &mut hits, &mut skipped, sandbox);
         console::set_color(LTGRAY);
         kprintln!("  {} match(es)", hits);
         if skipped > 0 {
@@ -2050,7 +2170,10 @@ fn cmd_find(needle: &str) {
 /// Skipping them silently would be worse: a search that quietly stops
 /// searching most of the tree reads exactly like a search that found nothing.
 /// So it skips and says how many, which is a fact the operator can act on.
-fn find_walk(n: &Node, at: &mut Vec<String>, needle: &str, hits: &mut u32, skipped: &mut u32) {
+fn find_walk(n: &Node, at: &mut Vec<String>, needle: &str, hits: &mut u32, skipped: &mut u32, sandbox: bool) {
+    if sandbox && protects(at, false) {
+        return;
+    }
     match n {
         Node::Blob(_) | Node::Away(_) => {
             let name_hit = at.last().map(|s| s.contains(needle)).unwrap_or(false);
@@ -2073,7 +2196,7 @@ fn find_walk(n: &Node, at: &mut Vec<String>, needle: &str, hits: &mut u32, skipp
             for e in es {
                 let (name, child) = (&e.name, &e.node);
                 at.push(name.clone());
-                find_walk(child, at, needle, hits, skipped);
+                find_walk(child, at, needle, hits, skipped, sandbox);
                 at.pop();
             }
         }

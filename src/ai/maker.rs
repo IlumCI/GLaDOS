@@ -205,6 +205,7 @@ impl Brain {
 /// `maker` can print the rest without printing it.
 pub const CLOUD_CFG: &str = "/etc/maker/cloud";
 pub const CLOUD_KEY: &str = "/etc/maker/cloud.key";
+pub const CLOUD_HANDOFF_KEY: &str = "/tmp/maker/key";
 
 /// The brain in force: the cloud only when it is configured *and* switched
 /// on, the local model otherwise.
@@ -864,20 +865,21 @@ fn ask_cloud_with(url: &str, model: &str, system: &str, user: &str) -> Result<St
     }
     // The key travels in a file the guest reads, never on a command line a
     // trace would print.
-    write("/tmp/maker/key", &key);
+    write(CLOUD_HANDOFF_KEY, &key);
     write("/tmp/maker/cloud.py", CLOUD_PY);
     write("/tmp/maker/system.txt", system);
     write("/tmp/maker/user.txt", user);
     let _ = crate::linux::ns::detach("/tmp/maker/reply.txt");
     let r = guest(
         &format!(
-            "python3 /tmp/maker/cloud.py '{}' '{}' /tmp/maker/key /tmp/maker/system.txt /tmp/maker/user.txt /tmp/maker/reply.txt",
+            "python3 /tmp/maker/cloud.py '{}' '{}' {} /tmp/maker/system.txt /tmp/maker/user.txt /tmp/maker/reply.txt",
             url.replace('\'', ""),
-            model.replace('\'', "")
+            model.replace('\'', ""),
+            CLOUD_HANDOFF_KEY
         ),
         180,
     );
-    let _ = crate::linux::ns::detach("/tmp/maker/key");
+    let _ = crate::linux::ns::detach(CLOUD_HANDOFF_KEY);
     match r? {
         (0, _) => read("/tmp/maker/reply.txt").ok_or_else(|| String::from("the cloud answered nothing")),
         (_, out) => Err(clip_head(&out, 400)),
