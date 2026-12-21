@@ -186,14 +186,20 @@ counter is mostly for, and the abuse limiter deliberately does not count it as
 abuse for exactly that reason -- so the one number that knew was also the one
 number designed not to complain.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:aee45cd436a5ca225f811fc815f483a1ce65888d1e2537181e9d057303ad0a1a -->
+
 It names **one slot** rather than asking for everything. The reason to ask is
 always about one coin, `make_job` advances the extranonce2 for an upstream coin
 and the job counter for a local one so the answer is a genuinely different
 search either way, and re-issuing every slot on every message is the precise
-shape of the churn bug the abuse test found once already. It is bounded at four
-a second per connection, which is about the job ring rather than about the CPU:
-`KEEP_JOBS` is 64, and a connection allowed to ask freely would evict the jobs
-every other miner is working.
+shape of the churn bug the abuse test found once already. A connection gets
+four work requests per second, with its initial greeting counting as one
+request. The pool keeps the last 64 jobs for each live connection. A job can
+only be submitted on the connection that received it.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Silence is a legal answer. An upstream coin with no template yet yields no job,
 and inventing one would put a miner on a search that can never pay.
@@ -682,9 +688,14 @@ from 836 KB to 1,824 KB resident and the published ledger to 641 KB, which is
 then re-serialised and rewritten every sixty seconds. At the connection ceiling
 that is about forty-nine hundred names a second.
 
-One worker per connection now. Re-greeting under the same name stays legal and
-is a no-op that re-issues work, because a client retrying its handshake after a
-timeout is doing something reasonable.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0a567a546c6e4faafba27e4bb539d882f13b6ab72c7e77c0e52d22bded8d7d02 -->
+
+One worker per connection now. Re-greeting under the same name returns the
+welcome again without issuing new jobs or resetting difficulty tracking.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **Two fixes, and it is worth being exact about what each one buys**, because
 the cap alone looked better in the argument than it measured. The same six

@@ -7,7 +7,7 @@
 //! decisions, and a decision that needs a TCP connection to reproduce is one
 //! nobody reproduces.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::mine::algo::{Algo, Hasher};
 use crate::mine::hash::below_target;
@@ -341,14 +341,6 @@ pub struct Pool {
     /// `None` by default, because it is unbounded by construction -- a share a
     /// few seconds forever -- and an operator should turn that on deliberately.
     pub sharelog: Option<std::path::PathBuf>,
-    /// Jobs still accepting shares, newest last. Bounded, because a miner that
-    /// never submits would otherwise grow this forever -- and because a job old
-    /// enough to fall off is a job whose shares are stale by definition.
-    issued: Vec<(String, Issued)>,
-    /// `(job, nonce)` already credited. The duplicate check is per job rather
-    /// than global: two coins can legitimately produce the same nonce, and a
-    /// global set would refuse the second as a duplicate of work it is not.
-    seen: Vec<(String, u32)>,
     tallies: HashMap<(String, String), Tally>,
     /// Shares that beat upstream's target, waiting for the upstream thread.
     ///
@@ -485,13 +477,35 @@ const LEDGER_VERSION: u32 = 3;
 /// How much better a candidate must pay before the pool switches to it.
 pub const SWITCH_MARGIN: f64 = 1.10;
 
-/// How many issued jobs to remember. Sixty-four is four coins' worth of a
-/// couple of minutes at a thirty-second job cadence, which is comfortably
-/// longer than any honest share takes to arrive.
+/// Bound the recent jobs and credited nonces of each live connection. Worker
+/// names are unauthenticated, so they cannot be used to share this history.
 const KEEP_JOBS: usize = 64;
-/// Nonces remembered for the duplicate check. Larger than `KEEP_JOBS` because
-/// one job can yield many shares, and a forgotten nonce is credited twice.
 const KEEP_NONCES: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct JobHistory {
+    issued: VecDeque<(String, Issued)>,
+    seen: VecDeque<(String, u32)>,
+}
+
+impl JobHistory {
+    /// Which algorithm a job wants, without validating anything.
+    ///
+    /// The budget needs this *before* the share is checked, because what a
+    /// check costs is a property of the algorithm and the decision is whether
+    /// to pay it at all.
+    pub(crate) fn algo_of_job(&self, job: &str) -> Option<String> {
+        self.issued
+            .iter()
+            .find(|(id, _)| id == job)
+            .map(|(_, j)| String::from(j.algo.name()))
+    }
+
+    /// The pool slot used to build this job, even in switched mode.
+    pub(crate) fn slot_of_job(&self, job: &str) -> Option<usize> {
+        self.issued.iter().find(|(id, _)| id == job).map(|(_, j)| j.slot as usize)
+    }
+}
 
 impl Pool {
     pub fn new(coins: Vec<Coin>) -> Pool {
@@ -500,8 +514,6 @@ impl Pool {
             work_serial: 0,
             switched: None,
             sharelog: None,
-            issued: Vec::new(),
-            seen: Vec::new(),
             tallies: HashMap::new(),
             forwards: Vec::new(),
             windows: HashMap::new(),
@@ -571,18 +583,6 @@ impl Pool {
         )
     }
 
-    /// Which algorithm a job wants, without validating anything.
-    ///
-    /// The budget needs this *before* the share is checked, because what a
-    /// check costs is a property of the algorithm and the decision is whether
-    /// to pay it at all.
-    pub fn algo_of_job(&self, job: &str) -> Option<String> {
-        self.issued
-            .iter()
-            .find(|(id, _)| id == job)
-            .map(|(_, j)| String::from(j.algo.name()))
-    }
-
     /// Every configured coin's label, in slot order.
     pub fn coin_labels(&self) -> Vec<String> {
         self.coins.iter().map(|c| c.label.clone()).collect()
@@ -605,7 +605,7 @@ impl Pool {
     /// takes a fresh job id, so two miners on one coin simply hold two
     /// `Issued` records with two targets and nothing has to be shared between
     /// them.
-    pub fn make_job(&mut self, slot: u32, bits: u32) -> Option<proto::Job> {
+    pub(crate) fn make_job(&mut self, history: &mut JobHistory, slot: u32, bits: u32) -> Option<proto::Job> {
         let coin = self.coins.get(slot as usize)?;
         let label = coin.label.clone();
         let algo = coin.algo.clone();
@@ -709,7 +709,10 @@ impl Pool {
             }
         };
 
-        self.issued.push((
+        if history.issued.len() == KEEP_JOBS {
+            history.issued.pop_front();
+        }
+        history.issued.push_back((
             job.clone(),
             Issued {
                 slot,
@@ -722,9 +725,6 @@ impl Pool {
                 up,
             },
         ));
-        if self.issued.len() > KEEP_JOBS {
-            self.issued.remove(0);
-        }
 
         Some(proto::Job {
             slot,
@@ -846,19 +846,6 @@ impl Pool {
         Some(self.window_work as f64 / per_block)
     }
 
-    /// Which coin an issued job belongs to.
-    ///
-    /// Asked of the pool rather than tracked a second time in the connection,
-    /// because the pool is already the one thing that knows -- and two records
-    /// of which job is which coin is the arrangement that eventually
-    /// disagrees.
-    pub fn slot_of_job(&self, job: &str) -> Option<usize> {
-        self.issued
-            .iter()
-            .find(|(id, _)| id == job)
-            .map(|(_, j)| j.slot as usize)
-    }
-
     /// Where a new connection should start on this coin.
     pub fn start_bits(&self, slot: usize) -> u32 {
         self.coins.get(slot).map(|c| c.share_bits).unwrap_or(20)
@@ -906,16 +893,15 @@ impl Pool {
     ///
     /// This is the one thing the pool cannot delegate and the reason it shares
     /// the kernel's source. Everything else here is bookkeeping.
-    pub fn submit(&mut self, worker: &str, sh: &proto::Share) -> Verdict {
-        let Some((_, job)) = self.issued.iter().find(|(id, _)| *id == sh.job) else {
+    pub(crate) fn submit(&mut self, history: &mut JobHistory, worker: &str, sh: &proto::Share) -> Verdict {
+        let Some((_, job)) = history.issued.iter().find(|(id, _)| *id == sh.job) else {
             // Not counted against the worker. The arithmetic may have been
             // perfect; the job simply aged out.
             self.tally(worker, "?").stale += 1;
             return Verdict::Stale;
         };
-        let job = job.clone();
 
-        if self.seen.iter().any(|(j, n)| *j == sh.job && *n == sh.nonce) {
+        if history.seen.iter().any(|(j, n)| *j == sh.job && *n == sh.nonce) {
             self.tally(worker, &job.coin).duplicate += 1;
             return Verdict::Duplicate;
         }
@@ -932,15 +918,15 @@ impl Pool {
             return Verdict::Bad;
         }
 
-        self.seen.push((sh.job.clone(), sh.nonce));
-        if self.seen.len() > KEEP_NONCES {
-            self.seen.remove(0);
+        if history.seen.len() == KEEP_NONCES {
+            history.seen.pop_front();
         }
+        history.seen.push_back((sh.job.clone(), sh.nonce));
 
         // Appended here rather than by the caller, because this is the only
         // place that holds all four things a verifier needs at once: the
         // assembled header, the nonce, the target this pool set, and the
-        // algorithm. `submit`'s own job table is gone thirty seconds later.
+        // algorithm. The connection's job history is temporary.
         //
         // A failed write is ignored on purpose. The share is already valid and
         // already credited; refusing it because a log could not be appended
@@ -1437,12 +1423,42 @@ mod tests {
         }])
     }
 
+    #[test]
+    fn job_history_is_bounded_and_private_to_its_connection() {
+        let mut p = a_pool();
+        let mut first = JobHistory::default();
+        let mut second = JobHistory::default();
+        let kept = p.make_job(&mut first, 0, 8).unwrap();
+        let retired = p.make_job(&mut second, 0, 8).unwrap();
+        for _ in 0..KEEP_JOBS {
+            p.make_job(&mut second, 0, 8).unwrap();
+        }
+        assert_eq!(second.issued.len(), KEEP_JOBS);
+        assert!(second.algo_of_job(&retired.job).is_none());
+        assert!(second.algo_of_job(&kept.job).is_none());
+        assert_eq!(first.slot_of_job(&kept.job), Some(0));
+    }
+
+    #[test]
+    fn greeting_retry_only_acknowledges_the_existing_session() {
+        let p = std::sync::Mutex::new(a_pool());
+        let mut conn = crate::session::Conn::new("peer");
+        let worker = "0x0000000000000000000000000000000000000001";
+        let initial = conn.on_line(&p, &proto::encode_hello(1, worker, "test"));
+        assert_eq!(initial.send.len(), 2, "welcome followed by a job");
+        let retry = conn.on_line(&p, &proto::encode_hello(2, worker, "test"));
+        let welcome = proto::Welcome { v: proto::VERSION, slots: 1, session: String::from("peer") };
+        assert_eq!(retry.send, vec![proto::encode_welcome(2, &welcome)]);
+        assert!(!retry.close);
+    }
+
     /// The check the whole pool rests on: a share is credited only when the
     /// pool can reproduce the hash the miner claims to have found.
     #[test]
     fn a_real_share_is_accepted_and_a_forged_one_is_not() {
+        let mut history = JobHistory::default();
         let mut p = a_pool();
-        let job = p.make_job(0, 8).unwrap();
+        let job = p.make_job(&mut history, 0, 8).unwrap();
         let mut h = Hasher::new(&job.algo, &job.header).unwrap();
 
         let mut good = None;
@@ -1455,12 +1471,12 @@ mod tests {
         let n = good.expect("no share inside 200k nonces at 8 leading bits");
 
         assert_eq!(
-            p.submit("w1", &proto::Share { job: job.job.clone(), nonce: n, echo: vec![] }),
+            p.submit(&mut history, "w1", &proto::Share { job: job.job.clone(), nonce: n, echo: vec![] }),
             Verdict::Accepted
         );
         // The same nonce again is a duplicate rather than a second credit.
         assert_eq!(
-            p.submit("w1", &proto::Share { job: job.job.clone(), nonce: n, echo: vec![] }),
+            p.submit(&mut history, "w1", &proto::Share { job: job.job.clone(), nonce: n, echo: vec![] }),
             Verdict::Duplicate
         );
         // A nonce that does not meet the target is refused however confidently
@@ -1479,13 +1495,13 @@ mod tests {
             .find(|n| !below_target(&h.hash(&job.header, *n), &job.target))
             .expect("some nonce misses an eight-bit target");
         assert_eq!(
-            p.submit("w1", &proto::Share { job: job.job.clone(), nonce: bad, echo: vec![] }),
+            p.submit(&mut history, "w1", &proto::Share { job: job.job.clone(), nonce: bad, echo: vec![] }),
             Verdict::Bad
         );
         // And a job the pool never issued is stale, not bad -- the distinction
         // decides whether a miner is misbehaving or merely late.
         assert_eq!(
-            p.submit("w1", &proto::Share { job: String::from("ffffffff"), nonce: n, echo: vec![] }),
+            p.submit(&mut history, "w1", &proto::Share { job: String::from("ffffffff"), nonce: n, echo: vec![] }),
             Verdict::Stale
         );
 
@@ -1499,6 +1515,7 @@ mod tests {
     /// would break silently: every share simply stops being accepted.
     #[test]
     fn a_share_is_validated_under_its_own_algorithm() {
+        let mut history = JobHistory::default();
         let mut p = Pool::new(vec![
             Coin {
                 label: String::from("a"),
@@ -1523,7 +1540,7 @@ mod tests {
                 e2: 0,
             },
         ]);
-        let ja = p.make_job(0, 8).unwrap();
+        let ja = p.make_job(&mut history, 0, 8).unwrap();
         let mut ha = Hasher::new(&ja.algo, &ja.header).unwrap();
         let n = (0..200_000u32)
             .find(|n| below_target(&ha.hash(&ja.header, *n), &ja.target))
@@ -1531,12 +1548,12 @@ mod tests {
 
         // Under blake2s the same header and nonce give a different digest, so
         // this nonce is almost certainly not a solution there.
-        let jb = p.make_job(1, 8).unwrap();
+        let jb = p.make_job(&mut history, 1, 8).unwrap();
         let mut hb = Hasher::new(&jb.algo, &jb.header).unwrap();
         assert_ne!(ha.hash(&ja.header, n), hb.hash(&jb.header, n));
 
         assert_eq!(
-            p.submit("w", &proto::Share { job: ja.job, nonce: n, echo: vec![] }),
+            p.submit(&mut history, "w", &proto::Share { job: ja.job, nonce: n, echo: vec![] }),
             Verdict::Accepted
         );
     }
@@ -1560,13 +1577,14 @@ mod tests {
     /// edit -- and a record nobody can tell has changed is not evidence.
     #[test]
     fn the_ledger_digest_depends_on_the_record_and_not_the_run() {
+        let mut history = JobHistory::default();
         let mut p = a_pool();
-        let job = p.make_job(0, 8).unwrap();
+        let job = p.make_job(&mut history, 0, 8).unwrap();
         let mut h = Hasher::new(&job.algo, &job.header).unwrap();
         let n = (0..200_000u32)
             .find(|n| below_target(&h.hash(&job.header, *n), &job.target))
             .expect("no share found");
-        p.submit("w1", &proto::Share { job: job.job, nonce: n, echo: vec![] });
+        p.submit(&mut history, "w1", &proto::Share { job: job.job, nonce: n, echo: vec![] });
 
         let a = p.ledger_json(1, 1_000);
         let b = p.ledger_json(1, 9_999);
@@ -1577,12 +1595,12 @@ mod tests {
 
         // And a record that genuinely changed must change it, or the digest is
         // decoration rather than evidence.
-        let job2 = p.make_job(0, 8).unwrap();
+        let job2 = p.make_job(&mut history, 0, 8).unwrap();
         let mut h2 = Hasher::new(&job2.algo, &job2.header).unwrap();
         let n2 = (0..200_000u32)
             .find(|n| below_target(&h2.hash(&job2.header, *n), &job2.target))
             .expect("no second share found");
-        p.submit("w2", &proto::Share { job: job2.job, nonce: n2, echo: vec![] });
+        p.submit(&mut history, "w2", &proto::Share { job: job2.job, nonce: n2, echo: vec![] });
         let c = p.ledger_json(1, 1_000);
         let dc = c.lines().find(|l| l.contains("digest")).unwrap();
         assert_ne!(da, dc, "a new share did not move the digest");
@@ -1752,13 +1770,14 @@ mod tests {
     /// less work than it did -- the heavyhash port was paying for a tenth.
     #[test]
     fn a_miner_is_never_held_harder_than_upstream() {
+        let mut history = JobHistory::default();
         let mut p = upstream_pool();
         let mut w = some_work();
         w.up_target = target_with_leading_zeros(20);
         p.set_work(0, w);
-        let j = p.make_job(0, 31).unwrap();
+        let j = p.make_job(&mut history, 0, 31).unwrap();
         assert!(j.target == target_with_leading_zeros(20), "capped at upstream's 20 bits");
-        let easy = p.make_job(0, 12).unwrap();
+        let easy = p.make_job(&mut history, 0, 12).unwrap();
         assert!(easy.target == target_with_leading_zeros(12), "an easier local target is left alone");
         assert_eq!(leading_zero_bits(&target_with_leading_zeros(27)), 27);
     }
@@ -1793,12 +1812,13 @@ mod tests {
     /// pay, which from the report looks exactly like a coin that is working.
     #[test]
     fn an_upstream_coin_with_no_work_yields_no_job() {
+        let mut history = JobHistory::default();
         let mut p = upstream_pool();
-        assert!(p.make_job(0, 8).is_none());
+        assert!(p.make_job(&mut history, 0, 8).is_none());
         assert!(!p.has_work(0));
         p.set_work(0, some_work());
         assert!(p.has_work(0));
-        assert!(p.make_job(0, 8).is_some());
+        assert!(p.make_job(&mut history, 0, 8).is_some());
     }
 
     /// Two jobs from one `mining.notify` must be two different searches.
@@ -1808,10 +1828,11 @@ mod tests {
     /// them for the other's -- with both looking busy while it happened.
     #[test]
     fn two_jobs_from_one_notify_use_different_extranonces() {
+        let mut history = JobHistory::default();
         let mut p = upstream_pool();
         p.set_work(0, some_work());
-        let a = p.make_job(0, 8).unwrap();
-        let b = p.make_job(0, 8).unwrap();
+        let a = p.make_job(&mut history, 0, 8).unwrap();
+        let b = p.make_job(&mut history, 0, 8).unwrap();
         assert_ne!(a.header, b.header, "same header means the same search");
         // And the difference is in the merkle root, since that is the only part
         // of the header an extranonce reaches. Everything else is upstream's,
@@ -1829,9 +1850,10 @@ mod tests {
     /// miner's log a week later.
     #[test]
     fn an_upstream_job_proves_its_own_header() {
+        let mut history = JobHistory::default();
         let mut p = upstream_pool();
         p.set_work(0, some_work());
-        let job = p.make_job(0, 8).unwrap();
+        let job = p.make_job(&mut history, 0, 8).unwrap();
         let proof = job.proof.expect("an upstream job carried no proof");
         assert!(
             proto::proves(&proof, &job.header),
@@ -1872,8 +1894,9 @@ mod tests {
     /// than none: it would look like evidence.
     #[test]
     fn a_local_coin_offers_no_proof() {
+        let mut history = JobHistory::default();
         let mut p = a_pool();
-        assert!(p.make_job(0, 8).unwrap().proof.is_none());
+        assert!(p.make_job(&mut history, 0, 8).unwrap().proof.is_none());
     }
 
     /// The window is meaningless until it can be said in blocks, and against a
@@ -2069,13 +2092,15 @@ mod tests {
         const JOBS: u32 = 8;
 
         fn run(bits: u32) -> Tally {
+            let mut history = JobHistory::default();
             let mut p = a_pool();
             for _ in 0..JOBS {
-                let job = p.make_job(0, bits).unwrap();
+                let job = p.make_job(&mut history, 0, bits).unwrap();
                 let mut h = Hasher::new(&job.algo, &job.header).unwrap();
                 for n in 0..SPAN {
                     if below_target(&h.hash(&job.header, n), &job.target) {
                         p.submit(
+                            &mut history,
                             "w",
                             &proto::Share {
                                 job: job.job.clone(),
@@ -2159,6 +2184,7 @@ mod tests {
     /// leave a miner silent for hours, which is why there are two.
     #[test]
     fn only_shares_beating_the_upstream_target_are_forwarded() {
+        let mut history = JobHistory::default();
         let mut p = upstream_pool();
         // Ours easy, upstream's hard enough that almost nothing passes it.
         p.set_work(
@@ -2168,13 +2194,14 @@ mod tests {
                 ..some_work()
             },
         );
-        let job = p.make_job(0, 8).unwrap();
+        let job = p.make_job(&mut history, 0, 8).unwrap();
         let mut h = Hasher::new(&job.algo, &job.header).unwrap();
 
         let mut accepted = 0;
         for n in 0..200_000u32 {
             if below_target(&h.hash(&job.header, n), &job.target)
                 && p.submit(
+                    &mut history,
                     "w",
                     &proto::Share {
                         job: job.job.clone(),
@@ -2211,13 +2238,15 @@ mod tests {
     /// disagreement is exactly what a digest over the rows is for.
     #[test]
     fn a_ledger_survives_being_written_and_read_back() {
+        let mut history = JobHistory::default();
         let mut p = a_pool();
-        let job = p.make_job(0, 8).unwrap();
+        let job = p.make_job(&mut history, 0, 8).unwrap();
         let mut h = Hasher::new(&job.algo, &job.header).unwrap();
         let n = (0..200_000u32)
             .find(|n| below_target(&h.hash(&job.header, *n), &job.target))
             .expect("no share found");
         p.submit(
+            &mut history,
             "w1",
             &proto::Share {
                 job: job.job.clone(),
@@ -2228,6 +2257,7 @@ mod tests {
         // A refusal too, so the row carries more than one non-zero field and a
         // reader that restored only `accepted` would be caught.
         p.submit(
+            &mut history,
             "w1",
             &proto::Share {
                 job: String::from("ffffffff"),
@@ -2260,13 +2290,15 @@ mod tests {
     /// obviously empty and is announced.
     #[test]
     fn a_tampered_ledger_is_refused() {
+        let mut history = JobHistory::default();
         let mut p = a_pool();
-        let job = p.make_job(0, 8).unwrap();
+        let job = p.make_job(&mut history, 0, 8).unwrap();
         let mut h = Hasher::new(&job.algo, &job.header).unwrap();
         let n = (0..200_000u32)
             .find(|n| below_target(&h.hash(&job.header, *n), &job.target))
             .expect("no share found");
         p.submit(
+            &mut history,
             "w1",
             &proto::Share {
                 job: job.job,
@@ -2298,9 +2330,10 @@ mod tests {
     /// job identical, so a nonce found once is a share forever.
     #[test]
     fn two_jobs_are_two_different_searches() {
+        let mut history = JobHistory::default();
         let mut p = a_pool();
-        let a = p.make_job(0, 8).unwrap();
-        let b = p.make_job(0, 8).unwrap();
+        let a = p.make_job(&mut history, 0, 8).unwrap();
+        let b = p.make_job(&mut history, 0, 8).unwrap();
         assert_ne!(a.job, b.job);
         assert_ne!(a.header, b.header);
     }
