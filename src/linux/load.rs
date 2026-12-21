@@ -304,6 +304,12 @@ struct Placed {
     span: usize,
 }
 
+/// An exclusive end at the boundary still leaves the last page inside it.
+fn image_fits_guest(base: u64, span: usize) -> bool {
+    use crate::mem::space::GUEST_END;
+    base < GUEST_END && base.checked_add(span as u64).is_some_and(|end| end <= GUEST_END)
+}
+
 /// Put one image in memory. Shared by the program and its interpreter, because
 /// the two differ in nothing a loader cares about: both are ELF, both may be
 /// `ET_DYN` or `ET_EXEC`, and both are copied segment by segment relative to
@@ -315,6 +321,12 @@ fn place(bytes: &[u8], arena: Option<u64>) -> Result<Placed, &'static str> {
     let span = hi.checked_sub(lo).ok_or("the segments span a range that runs backwards")? as usize;
     if span > MAX_SPAN {
         return Err("the image claims a span larger than this will place");
+    }
+    // Check the actual destination of the whole image, including gaps and
+    // zero-fill, before allocating backing or choosing a mapping path.
+    let guest_base = if img.relocatable() { arena } else { Some(lo) };
+    if guest_base.is_some_and(|base| !image_fits_guest(base, span)) {
+        return Err("the image lies outside the guest address range");
     }
 
     // A PIE goes wherever the heap has room; a fixed image goes where its
@@ -328,7 +340,7 @@ fn place(bytes: &[u8], arena: Option<u64>) -> Result<Placed, &'static str> {
         // does not care either way -- `ld.so` is handed whichever number this
         // returns and relocates against it.
         let e = Exec::new(span).ok_or("no room for the image")?;
-        let at = match arena {
+        let at = match guest_base {
             Some(a) => a,
             None => e.addr(),
         };
@@ -1107,6 +1119,13 @@ pub fn checks() -> Vec<(&'static str, bool)> {
     out.push((
         "the span of a gapped image covers both segments, not the larger one",
         two.span() == Some((0, 4096 + 4096)),
+    ));
+    let last_page = crate::mem::space::GUEST_END - 4096;
+    out.push((
+        "an image may fill the last guest page but cannot extend past it",
+        image_fits_guest(last_page, 4096)
+            && !image_fits_guest(last_page, 4097)
+            && !image_fits_guest(last_page + 4096, 4096),
     ));
 
     // Two properties of the interpreter table, both of which would be silent.
