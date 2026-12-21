@@ -327,6 +327,27 @@ fn seed_tools(sb: &mut Sysbox) {
           println(tally(\"/ai/tools\"))\n".to_vec()));
 }
 
+/// Old Maker versions kept the bearer credential and its guest handoff in
+/// the tree. Keep those files out of the live namespace when restoring it.
+/// Historical snapshots and copies can still hold the old key; it must be
+/// revoked, not migrated.
+fn remove_legacy_maker_keys(root: &mut Node) -> bool {
+    let mut removed = false;
+    for name in ["/etc/maker/cloud.key", "/tmp/maker/key"] {
+        let path = path_of(name);
+        if matches!(tree::resolve(root, &path), Some(Node::Blob(_) | Node::Away(_))) {
+            removed |= tree::remove(root, &path).is_some();
+        }
+    }
+    removed
+}
+
+fn warn_legacy_maker_keys(removed: bool) {
+    if removed {
+        kprintln!("  removed old Maker key files from the working tree; revoke the old cloud key");
+    }
+}
+
 /// Adopt the newest snapshot as the working tree, if there is one.
 ///
 /// This is the small end of the wedge the whole store design is pointed at: a
@@ -341,7 +362,8 @@ pub fn restore_latest() {
     let loaded = store::with(|st| root_of(st, seq)).flatten();
     match loaded {
         None => {}
-        Some(node) => {
+        Some(mut node) => {
+            let removed_keys = remove_legacy_maker_keys(&mut node);
             let files = tree::stats(&node).files;
             with(|s| {
                 s.root = node;
@@ -378,6 +400,7 @@ pub fn restore_latest() {
             console::set_color(LTGREEN);
             kprintln!("  restored snapshot {} ({} files)", seq, files);
             console::set_color(LTGRAY);
+            warn_legacy_maker_keys(removed_keys);
         }
     }
 }
@@ -2694,7 +2717,8 @@ fn cmd_back(arg: &str) {
     match loaded {
         None => err("no store mounted"),
         Some(None) => err("no such snapshot, or it did not verify"),
-        Some(Some(node)) => {
+        Some(Some(mut node)) => {
+            let removed_keys = remove_legacy_maker_keys(&mut node);
             with(|s| {
                 s.root = node;
                 s.cwd.clear();
@@ -2703,6 +2727,7 @@ fn cmd_back(arg: &str) {
             console::set_color(LTGREEN);
             kprintln!("  working tree is now snapshot {}", seq);
             console::set_color(LTGRAY);
+            warn_legacy_maker_keys(removed_keys);
             // Deliberately does not move the store's root. Nothing has been
             // rewritten and nothing has been lost: the newer snapshots are
             // still there, and 'snap' from here appends rather than

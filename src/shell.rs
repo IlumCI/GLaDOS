@@ -292,22 +292,28 @@ pub fn run(boot: &BootInfo, acpi: &Option<Acpi>) -> ! {
                     c.set_col(PROMPT_LEN + line.len().min(avail));
                 });
                 kprintln!();
-                // The one place the typed line reaches the serial log.
-                serial_println!("{}{}", PROMPT, line);
-
                 let trimmed = line.trim();
-                if !trimmed.is_empty() && history.last().map(|h| h.as_str()) != Some(trimmed) {
-                    history.push(String::from(trimmed));
-                    if history.len() > HISTORY_MAX {
-                        history.remove(0);
-                    }
-                }
-                // Re-arm pacing per command, so a skip requested during one
-                // command's output does not silently disable it forever.
+                let cloud_key = trimmed.strip_prefix("maker ").map(str::trim_start)
+                    .and_then(|s| s.strip_prefix("cloud ")).map(str::trim_start)
+                    .and_then(|s| s.strip_prefix("key ")).map(str::trim_start);
                 console::resume_pacing();
-                // A pipeline runs `execute` itself, with the console captured.
-                if !run_pipeline(trimmed, boot, acpi, &mut interp) {
-                    execute(trimmed, boot, acpi, &mut interp);
+                if let Some(key) = cloud_key {
+                    // Handle the credential before command history, serial
+                    // logging, or pipeline parsing can see the value.
+                    serial_println!("{}maker cloud key [redacted]", PROMPT);
+                    crate::ai::maker::set_key(key);
+                    kprintln!("  cloud key set for this boot");
+                } else {
+                    serial_println!("{}{}", PROMPT, line);
+                    if !trimmed.is_empty() && history.last().map(|h| h.as_str()) != Some(trimmed) {
+                        history.push(String::from(trimmed));
+                        if history.len() > HISTORY_MAX {
+                            history.remove(0);
+                        }
+                    }
+                    if !run_pipeline(trimmed, boot, acpi, &mut interp) {
+                        execute(trimmed, boot, acpi, &mut interp);
+                    }
                 }
                 // Between commands is the only place the namespace is
                 // guaranteed to be whole, so this is where an automatic
@@ -11446,8 +11452,7 @@ fn maker_cmd(rest: &str) {
                 "url" if !v.is_empty() => maker::set_cloud(Some(v), None, None),
                 "model" if !v.is_empty() => maker::set_cloud(None, Some(v), None),
                 "key" if !v.is_empty() => {
-                    maker::set_key(v);
-                    kprintln!("  key kept in {} and never printed", maker::CLOUD_KEY);
+                    kprintln!("  enter 'maker cloud key <key>' directly at the shell prompt");
                 }
                 "" => {}
                 _ => {
