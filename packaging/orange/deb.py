@@ -349,10 +349,9 @@ def arch_name(debname):
 # ---- the plan, and the package ---------------------------------------------------
 
 def plan(deb):
-    base = re.sub(r"[^A-Za-z0-9]+", "-", os.path.basename(deb))
     # Keep extracted paths private until the privileged conversion is done.
     os.makedirs(CACHE, exist_ok=True)
-    work = tempfile.mkdtemp(prefix=f"{base[:64]}-", dir=CACHE)
+    work = tempfile.mkdtemp(prefix="deb-", dir=CACHE)
     ctl_dir, root = unpack(deb, work)
     c = control(ctl_dir)
     name = c.get("Package") or die(f"{deb} has no Package field")
