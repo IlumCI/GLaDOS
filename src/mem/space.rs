@@ -48,6 +48,15 @@ const ENTRIES: usize = 512;
 /// taking the arithmetic on trust.
 pub const WINDOW: u64 = 1 << 39;
 
+/// Exclusive end of the lower canonical half with four levels of paging.
+pub(crate) const GUEST_END: u64 = 1 << 47;
+
+fn can_map_private(at: u64) -> bool {
+    // Reject addresses outside the guest range before the page-table walk
+    // drops upper bits. Below the window only recorded holes are safe.
+    at < GUEST_END && (at >= WINDOW || super::fixed::in_hole(at, 4096))
+}
+
 /// The memory type a leaf selects, through the PAT slots `cpu::mtrr` programs:
 /// slot 0 is write-back, slot 1 (PWT) write-combining, slot 3 (PWT|PCD)
 /// uncached.
@@ -277,9 +286,9 @@ impl Space {
 
     /// Map one 4 KiB page at `at`, privately to this space.
     ///
-    /// **Above `WINDOW` only.** Not because the tables could not take it --
-    /// `step` privatises its way down and the kernel's are never touched --
-    /// but because of what a low address *means*: the kernel is identity
+    /// **From `WINDOW` to `GUEST_END`, or inside a recorded low hole.**
+    /// Other low addresses must go through `map_low`. Even though `step`
+    /// copies tables before changing them, the kernel is identity
     /// mapped, so shadowing virtual `0x2c00000` in a space points the kernel's
     /// own heap pointer at somebody else's page for as long as that space is
     /// installed. The tables would be perfectly correct and the machine would
@@ -296,10 +305,7 @@ impl Space {
     /// lines in it, and a program reads the value it wrote before the device
     /// did; nothing faults and a few hundred cache lines are simply wrong.
     pub fn map_page_typed(&mut self, at: u64, phys: u64, writable: bool, user: bool, cache: Cache) -> bool {
-        // Below the window only inside the 32-bit hole: addresses with no
-        // memory and no device behind them, so shadowing one moves nothing the
-        // kernel uses. See `fixed::hole32`.
-        if at < WINDOW && !super::fixed::in_hole(at, 4096) {
+        if !can_map_private(at) {
             return false;
         }
         self.map_at(at, phys, writable, user, cache)
@@ -361,6 +367,9 @@ impl Space {
     pub fn map_low(&mut self, at: u64, phys: u64, writable: bool, user: bool)
         -> Result<(), &'static str>
     {
+        if at >= GUEST_END {
+            return Err("the address is outside the guest address range");
+        }
         if at % 4096 != 0 {
             return Err("a low mapping has to start on a page boundary");
         }
@@ -378,7 +387,7 @@ impl Space {
     /// and carries the rights it will have, so the first touch supplies a
     /// zeroed frame (`paging::populate`). Same address rules as `map_page`.
     pub fn promise_page(&mut self, at: u64, perm: super::paging::Perm) -> bool {
-        if at < WINDOW && !super::fixed::in_hole(at, 4096) {
+        if !can_map_private(at) {
             return false;
         }
         self.leaf_slot(at).is_some_and(|slot| {
@@ -390,7 +399,7 @@ impl Space {
     /// Write a raw leaf, for `fork` copying a promise or a demand-supplied
     /// page exactly as the parent has it. Same address rules as `map_page`.
     pub fn put_leaf(&mut self, at: u64, raw: u64) -> bool {
-        if at < WINDOW && !super::fixed::in_hole(at, 4096) {
+        if !can_map_private(at) {
             return false;
         }
         self.leaf_slot(at).is_some_and(|slot| {
@@ -609,6 +618,13 @@ pub fn checks() -> alloc::vec::Vec<(&'static str, bool)> {
     out.push((
         "a mapping below the window is refused, since entry 0 is the kernel's",
         !space.map_page(0x400000, 0x400000, true, false),
+    ));
+    out.push((
+        "guest mappings stop at the end of the lower canonical half",
+        can_map_private(GUEST_END - 4096)
+            && !space.map_page(GUEST_END, 0x400000, true, false)
+            && !space.promise_page(GUEST_END, super::paging::Perm::RWX)
+            && !space.put_leaf(GUEST_END, 0),
     ));
 
     if let (Some((ap, aphys)), Some((bp, bphys)), Some(mut other)) =
