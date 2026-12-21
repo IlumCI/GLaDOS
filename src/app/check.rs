@@ -59,8 +59,8 @@ impl Verdict {
 }
 
 /// Does the panel document parse, under the rules a stored one lives by?
-pub fn check_panel(text: &str) -> Verdict {
-    match uidoc::parse(text, uidoc::Origin::Stored) {
+pub fn check_panel(name: &str, text: &str) -> Verdict {
+    match uidoc::parse(text, uidoc::Origin::Stored(name)) {
         Ok(_) => Verdict::ok("panel parses"),
         Err(e) => Verdict::at(e.line, e.why),
     }
@@ -120,17 +120,17 @@ pub fn check_refs(app: &str, panel: &str, code: &str) -> Vec<Verdict> {
         let ops: Vec<&str> = parts.collect();
 
         // (function name, how many arguments the press will pass)
-        let want: Option<(&str, usize)> = match verb {
+        let want: Option<(String, usize)> = match verb {
             // `rows <fn>` calls it with nothing to build the list.
-            "rows" => ops.first().map(|f| (f.trim(), 0)),
-            "item" | "button" => ops.first().and_then(|a| call_in(a)),
-            "field" => ops.get(1).and_then(|a| call_in(a)),
+            "rows" => ops.first().map(|f| (f.trim().to_string(), 0)),
+            "item" | "button" | "choice" => ops.first().and_then(|a| call_in(app, line, a)),
+            "field" => ops.get(1).and_then(|a| call_in(app, line, a)),
             _ => None,
         };
         let Some((func, args)) = want else { continue };
         referenced += 1;
 
-        match defined.iter().find(|(d, _)| d == func) {
+        match defined.iter().find(|(d, _)| d == &func) {
             None => out.push(Verdict::at(
                 line,
                 alloc::format!("'{}' is not a function this application defines", func),
@@ -163,21 +163,13 @@ pub fn check_refs(app: &str, panel: &str, code: &str) -> Vec<Verdict> {
 /// An action is `run app <name> <fn> [args]` or `apply app <name> <fn>`, where
 /// `apply` supplies the field's text as one argument. Anything else -- `close`,
 /// `browse`, `none` -- calls nothing.
-fn call_in(action: &str) -> Option<(&str, usize)> {
-    let (verb, rest) = action.split_once(' ')?;
-    let applies = match verb {
-        "run" => false,
-        "apply" => true,
-        _ => return None,
-    };
-    let mut w = rest.split(' ');
-    if w.next()? != "app" {
-        return None;
+fn call_in(app: &str, line: usize, action: &str) -> Option<(String, usize)> {
+    use crate::gfx::ui::Action;
+    match uidoc::parse_action(line, action, uidoc::Origin::Stored(app)).ok()? {
+        Action::Call(call) => Some((call.function, usize::from(call.argument.is_some()))),
+        Action::ApplyCall(call) => Some((call.function, 1)),
+        _ => None,
     }
-    let _app = w.next()?;
-    let func = w.next()?;
-    let typed = w.next().is_some();
-    Some((func, usize::from(applies || typed)))
 }
 
 /// Run it, then look again.
@@ -224,7 +216,7 @@ pub fn smoke(root: &str, name: &str) -> Vec<Verdict> {
     // ...and the panel still parses once the program has done something. A row
     // function that emits a malformed line only does it when there is a row.
     let after = expand(root, name, &panel);
-    let v = check_panel(&after);
+    let v = check_panel(name, &after);
     if !v.ok {
         out.push(Verdict::at(
             v.line.unwrap_or(0),
@@ -256,7 +248,7 @@ fn expand(root: &str, name: &str, panel: &str) -> String {
                 let mut it =
                     aiksi::Interp::sandboxed(&jail).with_step_budget(aiksi::eval::DRAW_BUDGET);
                 let rows = aiksi::eval_line(&mut it, &code)
-                    .and_then(|_| aiksi::eval_line(&mut it, &alloc::format!("{}()", func.trim())))
+                    .and_then(|_| it.invoke_user(func.trim(), &[]))
                     .map(|v| v.render())
                     .unwrap_or_default();
                 out.push_str(&rows);
@@ -289,7 +281,7 @@ pub fn check_all(root: &str, name: &str) -> Vec<Verdict> {
     // not a widget the codec knows -- the stored template is deliberately not a
     // valid document, and the thing worth checking is what the desktop will
     // actually be handed.
-    let p = check_panel(&expand(root, name, &panel));
+    let p = check_panel(name, &expand(root, name, &panel));
     if !p.ok {
         return alloc::vec![p];
     }
@@ -348,15 +340,15 @@ pub fn selftest() -> bool {
     }
 
     // The document checks agree with the codec.
-    if !check_panel("panel\t1\ntitle\tA\nsep\n").ok {
+    if !check_panel("todo", "panel\t1\ntitle\tA\nsep\n").ok {
         return false;
     }
-    match check_panel("panel\t1\ntitle\tA\nnope\tx\n") {
+    match check_panel("todo", "panel\t1\ntitle\tA\nnope\tx\n") {
         v if !v.ok && v.line == Some(3) => {}
         _ => return false,
     }
     // A stored panel cannot reach the shell, and the check says so on the line.
-    match check_panel("panel\t1\ntitle\tA\nbutton\trun reboot\tGo\n") {
+    match check_panel("todo", "panel\t1\ntitle\tA\nbutton\trun reboot\tGo\n") {
         v if !v.ok && v.line == Some(3) => {}
         _ => return false,
     }

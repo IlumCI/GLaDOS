@@ -185,19 +185,28 @@ pub fn run(boot: &BootInfo, acpi: &Option<Acpi>) -> ! {
     prompt();
 
     loop {
-        // A window may have asked for a command. Run it as though it had been
-        // typed, so there is exactly one path from "a command should run" to
-        // "a command ran", whether it came from the keyboard or from a panel.
-        if let Some(cmd) = crate::gfx::desk::take_pending() {
-            // `kprintln!` already mirrors to serial, so the explicit
-            // `serial_println!` the typed path uses would echo this twice --
-            // the typed path needs it precisely because the line editor draws
-            // to the console only.
+        // Drain panel actions here so they get the same refresh and snapshot
+        // handling as terminal commands. Only builtin panels queue shell text.
+        if let Some(pending) = crate::gfx::desk::take_pending() {
+            use crate::gfx::desk::Pending;
             console::with(|c| c.set_col(PROMPT_LEN + line.len()));
-            kprintln!("{}", cmd);
-            console::resume_pacing();
-            if !run_pipeline(&cmd, boot, acpi, &mut interp) {
-                execute(&cmd, boot, acpi, &mut interp);
+            match pending {
+                Pending::Shell(cmd) => {
+                    kprintln!("{}", cmd);
+                    console::resume_pacing();
+                    if !run_pipeline(&cmd, boot, acpi, &mut interp) {
+                        execute(&cmd, boot, acpi, &mut interp);
+                    }
+                }
+                Pending::App(call) => {
+                    kprintln!("app {} {}", call.owner, call.function);
+                    console::resume_pacing();
+                    match call.run() {
+                        Ok(v) if !v.is_empty() => kprintln!("  {}", v),
+                        Ok(_) => {}
+                        Err(e) => kprintln!("  app: {}", e),
+                    }
+                }
             }
             crate::sysbox::autosnap_poll();
             note_if_mind_busy();
