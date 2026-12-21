@@ -1709,7 +1709,7 @@ impl Interp {
         if self.imported.contains(&full) {
             return Ok(());
         }
-        let Some(bytes) = crate::sysbox::read_blob(&full) else {
+        let Some(bytes) = crate::sysbox::read_blob_in_view(&full, self.caps == Caps::Sandbox) else {
             return Err(format!("use: no such program '{}'", full));
         };
         // Marked before evaluating, not after, or a file that imports itself
@@ -2412,7 +2412,10 @@ impl Interp {
                             cmd
                         ))
                     }
-                    Some(false) => {}
+                    Some(false) if crate::sysbox::sandbox_applet(cmd) => {}
+                    Some(false) => {
+                        return Err(format!("'{}' is outside the sandbox's read view", cmd));
+                    }
                 }
             }
         }
@@ -2618,7 +2621,7 @@ impl Interp {
             "read" => {
                 need(args, 1, "read")?;
                 let path = args[0].render();
-                match crate::sysbox::read_blob(&path) {
+                match crate::sysbox::read_blob_in_view(&path, self.caps == Caps::Sandbox) {
                     Some(bytes) => Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned())),
                     None => Err(format!("read: no such file '{}'", path)),
                 }
@@ -2626,8 +2629,11 @@ impl Interp {
             "exists" => {
                 need(args, 1, "exists")?;
                 let path = args[0].render();
-                let yes =
-                    crate::sysbox::is_dir(&path) || crate::sysbox::read_blob(&path).is_some();
+                let yes = if self.caps == Caps::Sandbox {
+                    crate::sysbox::sandbox_exists(&path)
+                } else {
+                    crate::sysbox::is_dir(&path) || crate::sysbox::read_blob(&path).is_some()
+                };
                 Ok(Value::Int(yes as i64))
             }
             // A list, not newline-joined text. It answered text, so every
@@ -2639,12 +2645,9 @@ impl Interp {
             "ls" => {
                 need(args, 1, "ls")?;
                 let path = args[0].render();
-                if !crate::sysbox::is_dir(&path) {
-                    return Err(format!("ls: '{}' is not a directory", path));
-                }
-                Ok(Value::List(
-                    crate::sysbox::children(&path).into_iter().map(Value::Str).collect(),
-                ))
+                let names = crate::sysbox::children_in_view(&path, self.caps == Caps::Sandbox)
+                    .ok_or_else(|| format!("ls: '{}' is not a directory", path))?;
+                Ok(Value::List(names.into_iter().map(Value::Str).collect()))
             }
             "write" => {
                 need(args, 2, "write")?;
@@ -2678,7 +2681,7 @@ impl Interp {
                     return Err(format!("applet: '{}' is not an applet", cmd));
                 }
                 console::begin_capture();
-                let ran = crate::sysbox::dispatch(cmd, rest);
+                let ran = crate::sysbox::dispatch_in_view(cmd, rest, self.caps == Caps::Sandbox);
                 let out = console::end_capture().unwrap_or_default();
                 if !ran {
                     return Err(format!("applet: '{}' did not run", cmd));
