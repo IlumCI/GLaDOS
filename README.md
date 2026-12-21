@@ -871,11 +871,24 @@ shaped which questions seemed answerable.
 
 ## Copyright
 
-**Copyright © 2026. All rights reserved.**
+**Copyright © 2026 The GLaDOS authors.**
 
-No licence is granted. This source is published to be read and not to be
-reused. You may not copy, modify, redistribute or create derivative works from
-it without written permission.
+The source code in this repository is licensed under the **Mozilla Public
+License, Version 2.0** (MPL-2.0). A copy is in [`LICENSE`](LICENSE), or at
+<https://mozilla.org/MPL/2.0/>.
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain
+one at https://mozilla.org/MPL/2.0/.
+
+MPL-2.0 is permissive in use and file-level copyleft: you may run, fork,
+distribute and sell this code, but a file of ours that you modify has to stay
+under the same licence. Contributions come in under the same terms with a DCO
+sign-off -- see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+**That licence covers the source code only.** The prose and documentation
+(`docs/`, `design/`), the images, and the GLaDOS name and marks are not
+licensed by it and remain all rights reserved.
 
 ### What is not ours
 
