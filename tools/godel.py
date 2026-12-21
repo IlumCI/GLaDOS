@@ -777,6 +777,33 @@ FORBIDDEN_DIFF = (
 )
 
 
+def check_path(path):
+    """Require an unambiguous, repository-relative file path."""
+    if path.startswith("/") or ".." in path.split("/"):
+        raise ValueError(f"the path {path!r} reaches outside the tree")
+    if (any(part in ("", ".") for part in path.split("/"))
+            or path != path.strip() or any(c in path for c in ('"', "\\"))
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)):
+        raise ValueError(f"the path {path!r} is not canonical")
+
+
+def path_refusals(path, kind=None):
+    try:
+        check_path(path)
+    except ValueError as e:
+        return [str(e)]
+    why = []
+    if any(path.startswith(pre) for pre in EVALUATOR):
+        why.append(f"{path} is the evaluator, which this lane may not touch")
+    if any(path.startswith(pre) for pre in knob.UNJUDGEABLE):
+        why.append(f"{path} is an unjudgeable surface")
+    if any(path.startswith(pre) for pre in PROTECTED):
+        why.append(f"{path} is protected (human-only or generated)")
+    if kind and not any(path.startswith(mask) for mask in kind.masks):
+        why.append(f"{path} is outside the {kind.name} kind's mask")
+    return why
+
+
 def diff_stats(patch):
     """Paths and line counts out of a unified diff, refusing every shape
     the loop must not emit: binaries, mode changes, renames, symlinks."""
@@ -802,13 +829,12 @@ def diff_stats(patch):
     paths, adds, dels = set(), 0, 0
     for line in patch.split("\n"):
         if line.startswith("+++ ") or line.startswith("--- "):
-            p = line[4:].strip()
+            p = line[4:]
             if p == "/dev/null":
                 continue
             if p.startswith(("a/", "b/")):
                 p = p[2:]
-            if p.startswith("/") or ".." in p.split("/"):
-                raise ValueError(f"the path {p!r} reaches outside the tree")
+            check_path(p)
             paths.add(p)
         elif line.startswith("+"):
             adds += 1
@@ -863,15 +889,12 @@ def admit(text):
         except ValueError as e:
             return why + [str(e)]
 
-    for p in paths:
-        if any(p.startswith(pre) for pre in EVALUATOR):
-            why.append(f"{p} is the evaluator, which this lane may not touch")
-        if any(p.startswith(pre) for pre in knob.UNJUDGEABLE):
-            why.append(f"{p} is an unjudgeable surface")
-        if any(p == pre or p.startswith(pre) for pre in PROTECTED):
-            why.append(f"{p} is protected (human-only or generated)")
-        if not any(p == m or p.startswith(m) for m in kind.masks):
-            why.append(f"{p} is outside the {kind.name} kind's mask")
+    try:
+        witness_paths = diff_stats(witness)[0] if witness else []
+    except ValueError as e:
+        return why + [f"witness: {e}"]
+    for p in sorted(set(paths + witness_paths)):
+        why.extend(path_refusals(p, kind))
     if len(paths) > kind.max_files:
         why.append(f"{len(paths)} files against the {kind.name} cap of {kind.max_files}")
     if adds + dels > kind.max_lines:
@@ -922,21 +945,50 @@ def rederive(root, parent_tree, patch, witness=""):
         idx = os.path.join(td, "index")
         env = dict(os.environ, GIT_INDEX_FILE=idx)
 
-        def g(*args, inp=None):
+        def g(*args, inp=None, raw=False):
             r = subprocess.run(["git", "-C", root, *args], env=env,
-                               capture_output=True, text=True, input=inp)
+                               capture_output=True, input=inp, text=not raw)
             if r.returncode != 0:
-                raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
-            return r.stdout.strip()
+                raise RuntimeError(f"git {' '.join(args)}: {os.fsdecode(r.stderr).strip()}")
+            return r.stdout if raw else r.stdout.strip()
+
+        def apply_diff(diff, before):
+            try:
+                paths, _, _ = diff_stats(diff)
+            except ValueError as e:
+                raise RuntimeError(str(e)) from e
+            for path in paths:
+                why = path_refusals(path)
+                if why:
+                    raise RuntimeError(why[0])
+            pfile = os.path.join(td, "patch.diff")
+            with io.open(pfile, "w", encoding="utf-8", newline="\n") as f:
+                f.write(diff + "\n")
+            g("apply", "--cached", pfile)
+            # Inspect the actual index, including deletes and both sides of
+            # any move. Compare each section against its own starting tree
+            # so the fix cannot hide a witness change by undoing it.
+            changed = g("diff-index", "--cached", "--name-only", "-z",
+                        "--no-renames", "--ignore-submodules=none", before,
+                        "--", raw=True)
+            unexpected = set(changed.split(b"\0")[:-1]) - {
+                path.encode("utf-8") for path in paths
+            }
+            if unexpected:
+                raise RuntimeError(f"Git changed paths not declared by the diff: "
+                                   f"{[os.fsdecode(p) for p in sorted(unexpected)]!r}")
 
         g("read-tree", parent_tree)
+        before = parent_tree
         if witness:
-            wfile = os.path.join(td, "w.diff")
-            io.open(wfile, "w", encoding="utf-8", newline="\n").write(witness + "\n")
-            g("apply", "--cached", wfile)
+            apply_diff(witness, before)
+            before = g("write-tree")
         if patch.startswith("knob 1"):
             got = dict(l.partition(" ")[::2] for l in patch.split("\n") if l)
             path, symbol = got["file"], got["symbol"]
+            why = path_refusals(path)
+            if why:
+                raise RuntimeError(why[0])
             old = g("cat-file", "blob", f"{parent_tree}:{path}")
             # The same swap knob.rewrite makes, in memory, with the same
             # staleness rule: a current value that is not the block's `from`
@@ -954,9 +1006,7 @@ def rederive(root, parent_tree, patch, witness=""):
             blob = g("hash-object", "-w", "--stdin", "--path", path, inp=new)
             g("update-index", "--cacheinfo", f"100644,{blob},{path}")
         else:
-            pfile = os.path.join(td, "p.diff")
-            io.open(pfile, "w", encoding="utf-8", newline="\n").write(patch + "\n")
-            g("apply", "--cached", pfile)
+            apply_diff(patch, before)
         return g("write-tree")
 
 
@@ -1040,24 +1090,17 @@ def admit_paths_only(env_text):
     the entry was made, but an evaluator path in a stored envelope is a
     corruption whenever it is noticed."""
     try:
-        _f, _w, patch = parse_envelope(env_text)
+        _f, witness, patch = parse_envelope(env_text)
+        if patch.startswith("knob 1"):
+            got = dict(l.partition(" ")[::2] for l in patch.split("\n") if l)
+            paths = [got.get("file", "")]
+        else:
+            paths, _, _ = diff_stats(patch)
+        if witness:
+            paths.extend(diff_stats(witness)[0])
     except ValueError as e:
         return [str(e)]
-    if patch.startswith("knob 1"):
-        got = dict(l.partition(" ")[::2] for l in patch.split("\n") if l)
-        paths = [got.get("file", "")]
-    else:
-        try:
-            paths, _a, _d = diff_stats(patch)
-        except ValueError as e:
-            return [str(e)]
-    out = []
-    for p in paths:
-        if any(p.startswith(pre) for pre in EVALUATOR):
-            out.append(f"stored envelope touches the evaluator: {p}")
-        if any(p.startswith(pre) for pre in knob.UNJUDGEABLE):
-            out.append(f"stored envelope touches an unjudgeable surface: {p}")
-    return out
+    return [reason for path in sorted(set(paths)) for reason in path_refusals(path)]
 
 
 # ------------------------------------------------------------------- next
@@ -3378,6 +3421,37 @@ def selftest():
         "--- a/src/../update.key\n+++ b/src/../update.key\n-a\n+b"))
     claim("a path that climbs out of the tree is refused",
           any("outside the tree" in w for w in admit(esc)))
+    alias = evl.replace("tools/rails.py", "tools//rails.py")
+    claim("admission and the stored envelope check refuse path aliases",
+          all(any("not canonical" in w for w in check(alias))
+              for check in (admit, admit_paths_only)))
+    witness_env = render_envelope(dict(fields, kind="bugfix"),
+                                  witness=parse_envelope(evl)[2],
+                                  patch=parse_envelope(nowit)[2])
+    claim("the witness is subject to the same evaluator path rules",
+          all(any("evaluator" in w for w in check(witness_env))
+              for check in (admit, admit_paths_only)))
+
+    with tempfile.TemporaryDirectory() as td:
+        git(td, "init", "-q")
+        parent = git(td, "write-tree")
+        diff = "--- /dev/null\n+++ b/src/example.rs\n@@ -0,0 +1 @@\n+fn f() {}"
+        candidate = rederive(td, parent, diff)
+        claim("a canonical file creation re-derives through Git",
+              git(td, "show", f"{candidate}:src/example.rs") == "fn f() {}"
+              and git(td, "write-tree") == parent)
+        # Git can create an empty file without any unified file headers.
+        extra = ("diff --git a/src/empty.rs b/src/empty.rs\n"
+                 "new file mode 100644\n")
+        try:
+            rederive(td, parent, extra +
+                     "diff --git a/src/example.rs b/src/example.rs\n"
+                     "new file mode 100644\n" + diff)
+        except RuntimeError as e:
+            claim("Git's actual paths must match the declared scope",
+                  "not declared by the diff" in str(e))
+        else:
+            claim("Git's actual paths must match the declared scope", False)
     # **`Kind.j1` and loop-judge.yml are two copies and must agree.** The
     # table says what a kind's J1 reads; the workflow branches on the same
     # three. A kind whose row said `claims` while the judge had no branch
