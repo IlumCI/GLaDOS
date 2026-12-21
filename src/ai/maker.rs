@@ -26,8 +26,8 @@
 //! writes programs with nothing outside it. `Brain::Cloud` is optional and off
 //! until somebody configures it (`maker cloud ...`), and it is reached the way
 //! everything network-shaped and userspace-shaped is reached here -- a short
-//! Python program in the guest, which has a TLS client with POST and the CA
-//! bundle, where the kernel's own client is GET-only by design. A cloud brain
+//! Python program in the guest, which has the CA bundle
+//! used to verify the cloud endpoint. A cloud brain
 //! that fails is reported and the local one is not silently substituted:
 //! "which model wrote this" is part of the result.
 //!
@@ -201,10 +201,9 @@ impl Brain {
     }
 }
 
-/// Where the cloud settings live. The key is in a file of its own so that
-/// `maker` can print the rest without printing it.
+/// Only the nonsecret settings belong in the snapshot-backed namespace.
 pub const CLOUD_CFG: &str = "/etc/maker/cloud";
-pub const CLOUD_KEY: &str = "/etc/maker/cloud.key";
+static CLOUD_KEY: crate::sync::Spin<Option<String>> = crate::sync::Spin::new(None);
 
 /// The brain in force: the cloud only when it is configured *and* switched
 /// on, the local model otherwise.
@@ -261,12 +260,11 @@ pub fn brain_cfg() -> (String, String, bool) {
 }
 
 pub fn set_key(key: &str) {
-    crate::sysbox::make_dir("/etc/maker");
-    crate::sysbox::write_text(CLOUD_KEY, key.trim());
+    *CLOUD_KEY.lock() = Some(String::from(key.trim()));
 }
 
 pub fn has_key() -> bool {
-    crate::sysbox::read_blob(CLOUD_KEY).map(|b| !b.is_empty()).unwrap_or(false)
+    CLOUD_KEY.lock().as_ref().is_some_and(|key| !key.is_empty())
 }
 
 // ---- projects ---------------------------------------------------------------
@@ -322,8 +320,7 @@ fn read(path: &str) -> Option<String> {
 // ---- the guest, as a tool runner -----------------------------------------------
 
 /// Run a shell script in the guest to its end and answer its exit status and
-/// what it printed. Every checker and the cloud brain go through here, so
-/// "what does running a tool mean" has one answer.
+/// what it printed. The checkers share this runner.
 fn guest(script: &str, secs: u64) -> Result<(i32, String), String> {
     if !crate::linux::disk::root_mounted() {
         return Err(String::from(
@@ -341,6 +338,13 @@ fn guest(script: &str, secs: u64) -> Result<(i32, String), String> {
     write("/tmp/maker/run.sh", &wrapped);
     let id = crate::linux::start_job_env_quiet("/usr/bin/bash", &["/tmp/maker/run.sh"], &["HOME=/tmp", "LANG=C.UTF-8"])
         .map_err(String::from)?;
+    wait_guest(id, secs)?;
+    let rc = read("/tmp/maker/rc").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(-1);
+    let out = read("/tmp/maker/out").unwrap_or_default();
+    Ok((rc, out))
+}
+
+fn wait_guest(id: u32, secs: u64) -> Result<(), String> {
     let deadline = crate::dev::lapic::ticks() + (secs + 10) * crate::TIMER_HZ as u64;
     loop {
         if let Some(r) = crate::job::list().into_iter().find(|r| r.id == id) {
@@ -358,9 +362,7 @@ fn guest(script: &str, secs: u64) -> Result<(i32, String), String> {
         }
         crate::task::sleep_until(crate::dev::lapic::ticks() + crate::TIMER_HZ as u64 / 10);
     }
-    let rc = read("/tmp/maker/rc").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(-1);
-    let out = read("/tmp/maker/out").unwrap_or_default();
-    Ok((rc, out))
+    Ok(())
 }
 
 /// Is a program installed in the guest?
@@ -833,24 +835,39 @@ fn ask_local_with(system: &str, user: &str, temperature: f32) -> Result<String, 
     Ok(text)
 }
 
-/// The cloud brain, as a guest program: Python has TLS with POST and the CA
-/// bundle, and this kernel's own client deliberately does not POST.
-const CLOUD_PY: &str = r#"import json, sys, urllib.request
-url, model, keyf, sysf, userf, outf = sys.argv[1:7]
-key = open(keyf).read().strip()
-body = {"model": model, "temperature": 0.2, "messages": [
-    {"role": "system", "content": open(sysf).read()},
-    {"role": "user", "content": open(userf).read()}]}
-req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+/// Run the fixed helper directly: scripts in shared scratch space can be
+/// changed by the programs Maker checks. Only the Python job gets the key.
+const CLOUD_PY: &str = r#"import json, os, sys, urllib.error, urllib.request
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+url, model, sysf, userf, outf = sys.argv[1:]
 try:
-    with urllib.request.urlopen(req, timeout=170) as r:
+    key = os.environ.pop("GLADOS_MAKER_KEY")
+    body = {"model": model, "temperature": 0.2, "messages": [
+        {"role": "system", "content": open(sysf, encoding="utf-8").read()},
+        {"role": "user", "content": open(userf, encoding="utf-8").read()}]}
+    req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    if req.type != "https":
+        raise ValueError("expected HTTPS")
+    req.add_header("Authorization", "Bearer " + key)
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=170) as r:
         reply = json.load(r)["choices"][0]["message"]["content"]
+    if not isinstance(reply, str) or key in reply:
+        raise ValueError("invalid reply")
+    result = "ok\n" + reply
 except urllib.error.HTTPError as e:
-    print("the cloud answered", e.code, e.read()[:300].decode("utf-8", "replace")); sys.exit(2)
-except Exception as e:
-    print("could not reach the cloud:", e); sys.exit(2)
-open(outf, "w").write(reply)
+    result = "http\n" + str(e.code)
+except Exception:
+    result = "error"
+try:
+    with open(outf, "w", encoding="utf-8") as f:
+        f.write(result)
+except Exception:
+    sys.exit(2)
 "#;
 
 fn ask_cloud(url: &str, model: &str, user: &str) -> Result<String, String> {
@@ -858,30 +875,36 @@ fn ask_cloud(url: &str, model: &str, user: &str) -> Result<String, String> {
 }
 
 fn ask_cloud_with(url: &str, model: &str, system: &str, user: &str) -> Result<String, String> {
-    let key = read(CLOUD_KEY).unwrap_or_default();
-    if key.trim().is_empty() {
-        return Err(String::from("the cloud brain has no key -- 'maker cloud key <key>'"));
+    let key = CLOUD_KEY.lock().clone().filter(|key| !key.is_empty())
+        .ok_or_else(|| String::from("the cloud brain has no key -- 'maker cloud key <key>'"))?;
+    if !crate::linux::disk::root_mounted() {
+        return Err(String::from("the cloud brain needs a Linux root image -- 'linux mount / 2'"));
     }
-    // The key travels in a file the guest reads, never on a command line a
-    // trace would print.
-    write("/tmp/maker/key", &key);
-    write("/tmp/maker/cloud.py", CLOUD_PY);
-    write("/tmp/maker/system.txt", system);
-    write("/tmp/maker/user.txt", user);
-    let _ = crate::linux::ns::detach("/tmp/maker/reply.txt");
-    let r = guest(
-        &format!(
-            "python3 /tmp/maker/cloud.py '{}' '{}' /tmp/maker/key /tmp/maker/system.txt /tmp/maker/user.txt /tmp/maker/reply.txt",
-            url.replace('\'', ""),
-            model.replace('\'', "")
-        ),
-        180,
-    );
-    let _ = crate::linux::ns::detach("/tmp/maker/key");
-    match r? {
-        (0, _) => read("/tmp/maker/reply.txt").ok_or_else(|| String::from("the cloud answered nothing")),
-        (_, out) => Err(clip_head(&out, 400)),
+    const SYSTEM_PATH: &str = "/tmp/maker/system.txt";
+    const USER_PATH: &str = "/tmp/maker/user.txt";
+    const REPLY_PATH: &str = "/tmp/maker/reply.txt";
+    let _ = crate::linux::ns::detach(REPLY_PATH);
+    if !write(SYSTEM_PATH, system) || !write(USER_PATH, user) {
+        return Err(String::from("could not prepare the cloud request"));
     }
+    // The loader takes overrides for this job's stack. They are not global
+    // guest environment variables, arguments, or namespace blobs.
+    let id = crate::linux::start_job_env_quiet(
+        "/usr/bin/python3",
+        &["-I", "-S", "-c", CLOUD_PY, url, model, SYSTEM_PATH, USER_PATH, REPLY_PATH],
+        &["HOME=/tmp", "LANG=C.UTF-8", &format!("GLADOS_MAKER_KEY={}", key)],
+    ).map_err(String::from)?;
+    wait_guest(id, 180)?;
+    let result = crate::linux::ns::read_blob(REPLY_PATH)
+        .and_then(|b| String::from_utf8(b).ok())
+        .ok_or_else(|| String::from("the cloud answered nothing"))?;
+    if let Some(reply) = result.strip_prefix("ok\n") {
+        return Ok(String::from(reply));
+    }
+    if let Some(status) = result.strip_prefix("http\n").and_then(|s| s.parse::<u16>().ok()) {
+        return Err(format!("the cloud answered HTTP {}", status));
+    }
+    Err(String::from("could not complete the cloud request or read its reply"))
 }
 
 // ---- the contract ----------------------------------------------------------------
