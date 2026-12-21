@@ -115,9 +115,6 @@ pub struct Frame {
     /// Pixels copied out of client buffers over this window's life, which a
     /// claim reads to tell a damage-limited commit from a whole one.
     pub copied: u64,
-    /// Whether the desktop last drew this window focused, which is when the
-    /// seat hands it the keyboard.
-    pub focused: bool,
 }
 
 pub type Shared = Arc<Spin<Frame>>;
@@ -613,7 +610,6 @@ impl Client {
                     commits: 1,
                     presented: 0,
                     copied: n,
-                    focused: false,
                 }));
                 tl.window = Some((key, Arc::clone(&frame)));
                 let full = tl.full;
