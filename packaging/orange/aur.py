@@ -95,15 +95,15 @@ def quiet(cmd):
 
 def satisfied(dep):
     """Is something installed that satisfies `dep` (versions included)?"""
-    return quiet(["pacman", "-T", dep]).returncode == 0
+    return quiet(["pacman", "-T", "--", dep]).returncode == 0
 
 
 def in_repos(dep):
     """Can pacman install `dep` from a repository -- a package, a provider or a group?"""
-    r = quiet(["pacman", "-Sp", "--print-format", "%n", dep])
+    r = quiet(["pacman", "-Sp", "--print-format", "%n", "--", dep])
     if r.returncode == 0 and r.stdout.strip():
         return True
-    return bool(quiet(["pacman", "-Sg", dep]).stdout.strip())
+    return bool(quiet(["pacman", "-Sg", "--", dep]).stdout.strip())
 
 
 def bare(dep):

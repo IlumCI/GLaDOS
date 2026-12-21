@@ -54,6 +54,9 @@ MULTIARCH = "usr/lib/x86_64-linux-gnu"
 
 say, die, quiet, run = aur.say, aur.die, aur.quiet, aur.run
 
+DEB_NAME = re.compile(r"[a-z0-9][a-z0-9.+-]+")
+ARCH_NAME = re.compile(r"[a-zA-Z0-9@_+][a-zA-Z0-9@._+-]*")
+
 # Debian names whose Arch name differs and that a binary cannot reveal: an
 # interpreter or a tool a script runs. Library packages are not here on
 # purpose -- the sonames answer for those, and answer correctly.
@@ -287,7 +290,7 @@ def owners(paths):
     paths = [os.path.realpath(p) for p in paths]
     if not paths:
         return set()
-    return {o for o in quiet(["pacman", "-Qqo"] + paths).stdout.split() if o}
+    return {o for o in quiet(["pacman", "-Qqo", "--"] + paths).stdout.split() if o}
 
 
 _files_synced = False
@@ -298,7 +301,7 @@ def provider_of(soname):
     global _files_synced
     m = re.match(r"(.+\.so)\.(\d+)", soname)
     if m:
-        r = quiet(["pacman", "-Sp", "--print-format", "%n", f"{m.group(1)}={m.group(2)}-64"])
+        r = quiet(["pacman", "-Sp", "--print-format", "%n", "--", f"{m.group(1)}={m.group(2)}-64"])
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip().split("\n")[-1]
     # The repositories' file lists are the last resort: they answer every
@@ -307,7 +310,7 @@ def provider_of(soname):
         say("fetching the repositories' file lists, to find which packages ship the libraries it needs")
         run(["pacman", "-Fy"], stdout=subprocess.DEVNULL)
     _files_synced = True
-    r = quiet(["pacman", "-F", "--machinereadable", f"usr/lib/{soname}"])
+    r = quiet(["pacman", "-F", "--machinereadable", "--", f"usr/lib/{soname}"])
     for line in r.stdout.split("\n"):
         parts = line.split("\0")
         if len(parts) >= 2 and parts[1]:
@@ -317,8 +320,11 @@ def provider_of(soname):
 
 def arch_name(debname):
     """A Debian package name as an Arch one, when that is knowable."""
+    if not DEB_NAME.fullmatch(debname):
+        return False
     if debname in NAMES:
-        return NAMES[debname]
+        mapped = NAMES[debname]
+        return mapped if mapped is None or ARCH_NAME.fullmatch(mapped) else False
     tries = [debname]
     # The two naming rules the distributions share in spirit: Perl and
     # Python modules, spelled from the other end.
@@ -329,7 +335,7 @@ def arch_name(debname):
     if m:
         tries.append("python-" + m.group(1))
     for t in tries:
-        if aur.satisfied(t) or aur.in_repos(t):
+        if ARCH_NAME.fullmatch(t) and (aur.satisfied(t) or aur.in_repos(t)):
             return t
     return False
 
@@ -502,11 +508,11 @@ def install(debs, force):
                 f"built against, so it would not start -- '--force' installs it anyway")
         repo = [d for d in p["deps"] if not aur.satisfied(d)]
         if repo:
-            r = run(["pacman", "-S", "--needed", "--asdeps", "--noconfirm"] + repo)
+            r = run(["pacman", "-S", "--needed", "--asdeps", "--noconfirm", "--"] + repo)
             if r.returncode != 0:
                 die("its dependencies did not install")
         pkg = package(p)
-        r = run(["pacman", "-U", "--noconfirm"] + (["--nodeps"] if force and p["missing"] else []) + [pkg])
+        r = run(["pacman", "-U", "--noconfirm"] + (["--nodeps"] if force and p["missing"] else []) + ["--", pkg])
         if r.returncode != 0:
             die(f"{p['name']} converted but did not install -- pacman says why above")
         shutil.rmtree(p["work"], ignore_errors=True)
@@ -532,7 +538,7 @@ def main(argv):
     elif verb == "list":
         if os.path.isdir(MARK):
             for n in sorted(os.listdir(MARK)):
-                r = quiet(["pacman", "-Q", n])
+                r = quiet(["pacman", "-Q", "--", n])
                 if r.returncode == 0:
                     print(r.stdout.strip())
     else:
