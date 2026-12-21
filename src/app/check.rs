@@ -59,8 +59,8 @@ impl Verdict {
 }
 
 /// Does the panel document parse, under the rules a stored one lives by?
-pub fn check_panel(text: &str) -> Verdict {
-    match uidoc::parse(text, uidoc::Origin::Stored) {
+pub fn check_panel(name: &str, text: &str) -> Verdict {
+    match uidoc::parse(text, uidoc::Origin::Stored(name)) {
         Ok(_) => Verdict::ok("panel parses"),
         Err(e) => Verdict::at(e.line, e.why),
     }
@@ -224,7 +224,7 @@ pub fn smoke(root: &str, name: &str) -> Vec<Verdict> {
     // ...and the panel still parses once the program has done something. A row
     // function that emits a malformed line only does it when there is a row.
     let after = expand(root, name, &panel);
-    let v = check_panel(&after);
+    let v = check_panel(name, &after);
     if !v.ok {
         out.push(Verdict::at(
             v.line.unwrap_or(0),
@@ -289,7 +289,7 @@ pub fn check_all(root: &str, name: &str) -> Vec<Verdict> {
     // not a widget the codec knows -- the stored template is deliberately not a
     // valid document, and the thing worth checking is what the desktop will
     // actually be handed.
-    let p = check_panel(&expand(root, name, &panel));
+    let p = check_panel(name, &expand(root, name, &panel));
     if !p.ok {
         return alloc::vec![p];
     }
@@ -348,15 +348,15 @@ pub fn selftest() -> bool {
     }
 
     // The document checks agree with the codec.
-    if !check_panel("panel\t1\ntitle\tA\nsep\n").ok {
+    if !check_panel("a", "panel\t1\ntitle\tA\nsep\n").ok {
         return false;
     }
-    match check_panel("panel\t1\ntitle\tA\nnope\tx\n") {
+    match check_panel("a", "panel\t1\ntitle\tA\nnope\tx\n") {
         v if !v.ok && v.line == Some(3) => {}
         _ => return false,
     }
     // A stored panel cannot reach the shell, and the check says so on the line.
-    match check_panel("panel\t1\ntitle\tA\nbutton\trun reboot\tGo\n") {
+    match check_panel("a", "panel\t1\ntitle\tA\nbutton\trun reboot\tGo\n") {
         v if !v.ok && v.line == Some(3) => {}
         _ => return false,
     }

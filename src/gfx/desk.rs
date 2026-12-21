@@ -419,10 +419,15 @@ pub struct Desktop {
 }
 
 static DESK: Racy<Option<Desktop>> = Racy::new(None);
+pub enum Pending {
+    Command(String),
+    Call(ui::AppCall),
+}
+
 /// Locked: the shell drains it while the compositor (a key, a click) and
 /// other tasks push. It was a `Racy`, which was a promise that only one task
 /// ever touched it, and the compositor routing keys made that untrue.
-static PENDING: crate::sync::Spin<Vec<String>> = crate::sync::Spin::new(Vec::new());
+static PENDING: crate::sync::Spin<Vec<Pending>> = crate::sync::Spin::new(Vec::new());
 
 /// How many queued commands are kept.
 ///
@@ -446,18 +451,25 @@ const PENDING_CAP: usize = 8;
 /// Full drops the *newest* and says so. The alternative -- pushing the oldest
 /// out -- is the bug this replaces, arriving one command later.
 pub fn queue_command(cmd: &str) {
-    let full = {
-        let mut q = PENDING.lock_irq();
-        let full = q.len() >= PENDING_CAP;
-        if !full {
-            q.push(String::from(cmd));
-        }
-        full
-    };
-    // Said outside the lock: printing takes the console's.
-    if full {
+    if !enqueue(Pending::Command(String::from(cmd))) {
         crate::kprintln!("  (queue full -- '{}' dropped)", cmd);
     }
+}
+
+fn queue_app_call(call: ui::AppCall) {
+    focus_terminal();
+    if !enqueue(Pending::Call(call)) {
+        crate::kprintln!("  (queue full -- application call dropped)");
+    }
+}
+
+fn enqueue(pending: Pending) -> bool {
+    let mut q = PENDING.lock_irq();
+    if q.len() >= PENDING_CAP {
+        return false;
+    }
+    q.push(pending);
+    true
 }
 
 /// Desktop changes asked for by a task that does not own the desktop.
@@ -2085,14 +2097,14 @@ pub fn selftest() -> bool {
         }
         claim("the queue fills to its cap and no further", pending_len() == PENDING_CAP);
         let first = take_pending();
-        claim("and the oldest press is the one that survives", first.as_deref() == Some("q0"));
+        claim("and the oldest press is the one that survives", matches!(&first, Some(Pending::Command(cmd)) if cmd == "q0"));
         let mut last = first;
         while let Some(n) = take_pending() {
             last = Some(n);
         }
         claim(
             "while the one past the cap was refused",
-            last.as_deref() == Some(&alloc::format!("q{}", PENDING_CAP - 1)[..]),
+            matches!(last, Some(Pending::Command(cmd)) if cmd == alloc::format!("q{}", PENDING_CAP - 1)),
         );
         claim("and draining leaves it empty", pending_len() == 0);
     }
@@ -3281,6 +3293,7 @@ fn caption_action(f: usize, which: usize) {
 /// in one place, so a pointer activation and an Enter cannot diverge.
 fn act_on(step: ui::Step) {
     match step {
+        ui::Step::Call(call) => queue_app_call(call),
         ui::Step::Do(Action::Run(cmd)) => {
             focus_terminal();
             queue_command(&cmd);
@@ -7058,6 +7071,7 @@ pub fn key(k: u8) -> Route {
             match step {
                 Some(ui::Step::Redraw) => super::render::invalidate(),
                 Some(ui::Step::Close) => close_focused(),
+                Some(ui::Step::Call(call)) => queue_app_call(call),
                 Some(ui::Step::Do(Action::Run(cmd))) => {
                     focus_terminal();
                     queue_command(&cmd);
@@ -7385,7 +7399,7 @@ pub fn redraw_over_terminal() {
     let _ = overlapped;
 }
 
-pub fn take_pending() -> Option<String> {
+pub fn take_pending() -> Option<Pending> {
     let mut q = PENDING.lock_irq();
     if q.is_empty() {
         return None;

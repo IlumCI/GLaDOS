@@ -167,7 +167,7 @@ fn without_rows(panel: &str) -> String {
 fn trouble(name: &str, lines: &[String], code: &str) -> usize {
     let panel = joined(lines);
     let mut n = 0;
-    if !check::check_panel(&without_rows(&panel)).ok {
+    if !check::check_panel(name, &without_rows(&panel)).ok {
         n += 1;
     }
     n + check::check_refs(name, &panel, code)
@@ -185,7 +185,7 @@ fn first_fault(name: &str, lines: &[String], code: &str) -> Option<(usize, Strin
     // Parse failures first: a document that does not parse makes every later
     // verdict a claim about something nobody can read. The line has to be
     // mapped back, because the row directive was taken out before parsing.
-    let v = check::check_panel(&without_rows(&panel));
+    let v = check::check_panel(name, &without_rows(&panel));
     if !v.ok {
         return Some((v.line.map(|l| map_line(&panel, l)).unwrap_or(0), v.why));
     }

@@ -251,7 +251,7 @@ pub fn document(name: &str) -> Option<String> {
 /// An application as a panel, ready to put in a window.
 pub fn panel(name: &str) -> Option<(String, Panel)> {
     let doc = document(name)?;
-    match uidoc::parse(&doc, uidoc::Origin::Stored) {
+    match uidoc::parse(&doc, uidoc::Origin::Stored(name)) {
         Ok(p) => Some((alloc::format!("{}", name), p)),
         // A broken document still opens, showing what is wrong with it. An app
         // that refuses to appear cannot be debugged from inside the machine it

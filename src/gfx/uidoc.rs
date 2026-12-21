@@ -27,7 +27,7 @@
 //! Putting them in the text would give two identical applications different
 //! content addresses and turn a lineage into noise.
 
-use super::ui::{note, Action, Panel, Tone, Widget};
+use super::ui::{note, Action, AppCall, Panel, Tone, Widget};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -73,26 +73,15 @@ impl ParseError {
 
 /// Where a document came from, which decides what its actions may do.
 ///
-/// This is the difference between a sandbox and a decoration. An `Action` is a
-/// shell command line: it reaches `PENDING` and then `shell::execute`, which
-/// knows nothing about capabilities. So `Action::Run("reboot")` inside a stored
-/// document would walk straight past any gate placed in the interpreter. A
-/// document the machine wrote is therefore restricted at the point it is read,
-/// where the restriction cannot be bypassed by anything downstream.
+/// A stored document names its own application. Its command actions are checked
+/// here and dispatched as application calls when activated.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
+pub enum Origin<'a> {
     /// Compiled into the kernel, written by a person. Unrestricted.
     Builtin,
     /// Loaded from the namespace. Restricted.
-    Stored,
+    Stored(&'a str),
 }
-
-/// The one command prefix a stored document may invoke.
-///
-/// Everything an application does goes through its own dispatcher, so the set
-/// of things a generated panel can run is the set of functions in its own
-/// program -- not the shell's vocabulary.
-const STORED_PREFIX: &str = "app ";
 
 /// Whether a generated panel's text can actually be put on screen.
 ///
@@ -128,7 +117,7 @@ fn render_action(a: &Action) -> String {
     }
 }
 
-fn parse_action(line: usize, s: &str, origin: Origin) -> Result<Action, ParseError> {
+fn parse_action(line: usize, s: &str, origin: Origin<'_>) -> Result<Action, ParseError> {
     let (verb, rest) = match s.split_once(' ') {
         Some((v, r)) => (v, r),
         None => (s, ""),
@@ -141,7 +130,7 @@ fn parse_action(line: usize, s: &str, origin: Origin) -> Result<Action, ParseErr
         "none" if rest.is_empty() => Action::None,
         _ => return Err(ParseError::at(line, "unknown action")),
     };
-    if origin == Origin::Stored && !stored_admits(&a) {
+    if matches!(origin, Origin::Stored(name) if !stored_admits(name, &a)) {
         return Err(ParseError::at(
             line,
             "a stored panel may only run its own program, browse an app, or close",
@@ -150,9 +139,9 @@ fn parse_action(line: usize, s: &str, origin: Origin) -> Result<Action, ParseErr
     Ok(a)
 }
 
-fn stored_admits(a: &Action) -> bool {
+fn stored_admits(name: &str, a: &Action) -> bool {
     match a {
-        Action::Run(c) | Action::Apply(c) => c.starts_with(STORED_PREFIX),
+        Action::Run(c) | Action::Apply(c) => AppCall::parts(name, c).is_some(),
         Action::Browse(r) => r.starts_with("app:"),
         Action::Close | Action::None => true,
     }
@@ -277,7 +266,7 @@ pub fn render(p: &Panel) -> String {
 /// `Apply`, rows past what the layout can draw, an operand too wide to fit. A
 /// model can be told about a parse error. It cannot be told about a widget that
 /// was laid out and then clipped.
-pub fn parse(text: &str, origin: Origin) -> Result<Panel, ParseError> {
+pub fn parse(text: &str, origin: Origin<'_>) -> Result<Panel, ParseError> {
     let mut title: Option<String> = None;
     let mut widgets: Vec<Widget> = Vec::new();
     let mut fields = 0usize;
@@ -398,7 +387,11 @@ pub fn parse(text: &str, origin: Origin) -> Result<Panel, ParseError> {
     let Some(title) = title else {
         return Err(ParseError::at(0, "no 'title' line"));
     };
-    Ok(Panel::new(&title, widgets))
+    let mut panel = Panel::new(&title, widgets);
+    if let Origin::Stored(name) = origin {
+        panel.stored_app = Some(name.to_string());
+    }
+    Ok(panel)
 }
 
 // --- verification --------------------------------------------------------
@@ -545,11 +538,8 @@ pub fn selftest() -> bool {
         _ => return false,
     }
 
-    // The gate. A stored panel cannot reach the shell's vocabulary, and this is
-    // the check that makes the sandbox real rather than decorative: an action is
-    // a command line, and it reaches `shell::execute`, which has no idea where
-    // it came from.
-    let stored = |t: &str| parse(t, Origin::Stored);
+    // Stored panels can only dispatch calls bound to their own application.
+    let stored = |t: &str| parse(t, Origin::Stored("todo"));
     if stored("panel\t1\ntitle\tA\nbutton\trun reboot\tGo\n").is_ok() {
         return false;
     }
@@ -563,7 +553,25 @@ pub fn selftest() -> bool {
         // `run`/`apply` carry the verb; a bare payload is not an action.
         return false;
     }
-    if stored("panel\t1\ntitle\tA\nbutton\trun app add\tAdd\n").is_err() {
+    if stored("panel\t1\ntitle\tA\nbutton\trun app other add\tAdd\n").is_ok() {
+        return false;
+    }
+    if stored("panel\t1\ntitle\tA\nfield\tText\tapply app todo\tadd\n").is_ok() {
+        return false;
+    }
+    let run = "panel\t1\ntitle\tA\nbutton\trun app todo add bread | butter\tAdd\n";
+    let Ok(mut panel) = stored(run) else { return false };
+    if render(&panel) != run
+        || !matches!(panel.key(b'\n'), super::ui::Step::Call(c)
+            if c.name == "todo" && c.func == "add" && c.arg == "bread | butter")
+    {
+        return false;
+    }
+    let apply = "panel\t1\ntitle\tA\nfield\tText\tapply app todo add\t1 > 0 | 2\n";
+    let Ok(mut panel) = stored(apply) else { return false };
+    if !matches!(panel.key(b'\n'), super::ui::Step::Call(c)
+        if c.name == "todo" && c.func == "add" && c.arg == "1 > 0 | 2")
+    {
         return false;
     }
     if stored("panel\t1\ntitle\tA\nbutton\tbrowse app:todo\tGo\n").is_err() {

@@ -185,19 +185,28 @@ pub fn run(boot: &BootInfo, acpi: &Option<Acpi>) -> ! {
     prompt();
 
     loop {
-        // A window may have asked for a command. Run it as though it had been
-        // typed, so there is exactly one path from "a command should run" to
-        // "a command ran", whether it came from the keyboard or from a panel.
-        if let Some(cmd) = crate::gfx::desk::take_pending() {
+        // Builtin windows may queue shell commands. Stored panels queue
+        // application calls, which never enter the shell parser.
+        if let Some(pending) = crate::gfx::desk::take_pending() {
             // `kprintln!` already mirrors to serial, so the explicit
             // `serial_println!` the typed path uses would echo this twice --
             // the typed path needs it precisely because the line editor draws
             // to the console only.
             console::with(|c| c.set_col(PROMPT_LEN + line.len()));
-            kprintln!("{}", cmd);
-            console::resume_pacing();
-            if !run_pipeline(&cmd, boot, acpi, &mut interp) {
-                execute(&cmd, boot, acpi, &mut interp);
+            match pending {
+                crate::gfx::desk::Pending::Command(cmd) => {
+                    kprintln!("{}", cmd);
+                    console::resume_pacing();
+                    if !run_pipeline(&cmd, boot, acpi, &mut interp) {
+                        execute(&cmd, boot, acpi, &mut interp);
+                    }
+                }
+                crate::gfx::desk::Pending::Call(call) => {
+                    kprintln!("app {} {} {}", call.name, call.func, call.arg);
+                    console::resume_pacing();
+                    let _running = start_command(true);
+                    print_app_call(&call.name, &call.func, &call.arg);
+                }
             }
             crate::sysbox::autosnap_poll();
             note_if_mind_busy();
@@ -2604,12 +2613,24 @@ impl Drop for Running {
     }
 }
 
-fn execute(line: &str, boot: &BootInfo, acpi: &Option<Acpi>, interp: &mut aiksi::Interp) {
-    if !line.trim().is_empty() {
+fn start_command(nonempty: bool) -> Running {
+    if nonempty {
         LAST_LINE_AT.store(lapic::ticks() / crate::TIMER_HZ as u64, core::sync::atomic::Ordering::Relaxed);
     }
     IN_COMMAND.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let _running = Running;
+    Running
+}
+
+fn print_app_call(name: &str, func: &str, arg: &str) {
+    match crate::app::call_fn(name, func, arg) {
+        Ok(v) if !v.is_empty() => kprintln!("  {}", v),
+        Ok(_) => {}
+        Err(e) => kprintln!("  app: {}", e),
+    }
+}
+
+fn execute(line: &str, boot: &BootInfo, acpi: &Option<Acpi>, interp: &mut aiksi::Interp) {
+    let _running = start_command(!line.trim().is_empty());
     // A miner image asking for its payout address takes a typed `0x...` line
     // before anything else can. See `mine::boot::answer`.
     if let Some(msg) = crate::mine::boot::answer(line) {
@@ -8903,14 +8924,7 @@ fn execute(line: &str, boot: &BootInfo, acpi: &Option<Acpi>, interp: &mut aiksi:
                     // The rest, not one word: `app todo add buy milk` has to
                     // keep its spaces, and the parent no longer glues them on.
                     let arg = w.rest();
-                    match crate::app::call_fn(name, func, arg) {
-                        Ok(v) => {
-                            if !v.is_empty() {
-                                kprintln!("  {}", v);
-                            }
-                        }
-                        Err(e) => kprintln!("  app: {}", e),
-                    }
+                    print_app_call(name, func, arg);
                 }
             }
         }
