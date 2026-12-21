@@ -69,10 +69,8 @@ const STATUS_COL: usize = 14;
 
 /// What activating a control does.
 ///
-/// A shell command line rather than a function pointer, because the set of
-/// things a panel can do is exactly the set of things that can be typed --
-/// which keeps the GUI from becoming a second, smaller system with its own
-/// capabilities.
+/// Builtin controls can issue shell commands. Stored controls carry the same
+/// document text, but activation resolves it to an application call.
 #[derive(Clone, Hash)]
 pub enum Action {
     Run(String),
@@ -236,13 +234,38 @@ pub enum Step {
     Idle,
     Redraw,
     Do(Action),
+    Call(AppCall),
     Close,
+}
+
+/// An application call that never goes through the shell parser.
+#[derive(Debug)]
+pub struct AppCall {
+    pub name: String,
+    pub func: String,
+    pub arg: String,
+}
+
+impl AppCall {
+    /// Check the target and function before looking at any field text.
+    pub(super) fn parts<'a>(name: &str, command: &'a str) -> Option<(&'a str, &'a str)> {
+        let mut words = crate::shell::Words::new(command.strip_prefix("app ")?);
+        if words.next()? != name || name.contains('/') || matches!(name, "." | "..") {
+            return None;
+        }
+        let func = words.next()?;
+        if !func.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return None;
+        }
+        Some((func, words.rest()))
+    }
 }
 
 pub struct Panel {
     pub title: String,
     pub widgets: Vec<Widget>,
     focus: usize,
+    pub(super) stored_app: Option<String>,
 }
 
 impl Panel {
@@ -253,7 +276,7 @@ impl Panel {
     }
 
     pub fn new(title: &str, widgets: Vec<Widget>) -> Self {
-        let mut p = Self { title: String::from(title), widgets, focus: 0 };
+        let mut p = Self { title: String::from(title), widgets, focus: 0, stored_app: None };
         if !p.widgets.get(0).map(|w| w.focusable()).unwrap_or(false) {
             p.advance(false);
         }
@@ -283,25 +306,46 @@ impl Panel {
         match self.widgets.get(self.focus) {
             Some(Widget::Button { action, .. }) => match action {
                 Action::Close => Step::Close,
-                Action::Apply(prefix) => Step::Do(self.substituted(prefix)),
-                a => Step::Do(a.clone()),
+                a => self.command_step(a),
             },
             // Enter in a field submits it, through whatever template it
             // carries.
             Some(Widget::Field { text, submit, .. }) => match submit {
-                Action::Apply(prefix) => Step::Do(self.substituted(prefix)),
                 Action::Browse(prefix) => {
                     Step::Do(Action::Browse(alloc::format!("{}{}", prefix, text)))
                 }
-                a => Step::Do(a.clone()),
+                a => self.command_step(a),
             },
             Some(Widget::List { items, sel }) | Some(Widget::Choices { options: items, sel, .. }) => match items.get(*sel) {
                 Some((_, Action::Close)) => Step::Close,
+                Some((_, a)) if self.stored_app.is_some() => self.command_step(a),
                 Some((_, a)) => Step::Do(a.clone()),
                 None => Step::Idle,
             },
             _ => Step::Idle,
         }
+    }
+
+    fn command_step(&self, action: &Action) -> Step {
+        let (command, apply) = match action {
+            Action::Run(command) => (command, false),
+            Action::Apply(command) => (command, true),
+            _ => return Step::Do(action.clone()),
+        };
+        let Some(name) = &self.stored_app else {
+            return Step::Do(if apply { self.substituted(command) } else { action.clone() });
+        };
+        let Some((func, arg)) = AppCall::parts(name, command) else {
+            return Step::Idle;
+        };
+        let arg = match (apply, self.field_text()) {
+            (true, Some(text)) if !text.is_empty() && !arg.is_empty() => {
+                alloc::format!("{} {}", arg, text.trim_end())
+            }
+            (true, Some(text)) if !text.is_empty() => String::from(text.trim()),
+            _ => String::from(arg.trim_end()),
+        };
+        Step::Call(AppCall { name: name.clone(), func: String::from(func), arg })
     }
 
     /// A command with the field text appended, or bare if there is no field.
