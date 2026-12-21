@@ -22,7 +22,7 @@ use crate::budget::Budget;
 use crate::clock;
 use crate::json::Json;
 use crate::mine::proto;
-use crate::pool::{Pool, Verdict};
+use crate::pool::{JobHistory, Pool, Verdict};
 use crate::vardiff::VarDiff;
 
 /// ### Why an unauthenticated pool needs these three numbers
@@ -52,12 +52,10 @@ pub const MAX_BAD: u32 = 32;
 /// caps one connection at 150 ms of validation per second -- fifteen percent of
 /// a core even if every message is garbage.
 pub const MAX_SUBMITS_PER_SEC: u32 = 20;
-/// A `glados.work` costs one job build rather than a validation, so the bound
-/// is about the job ring rather than about the CPU: `KEEP_JOBS` is 64, and a
-/// connection allowed to ask freely would evict every job every other miner is
-/// working. Four a second is well above what any real device needs -- an RTX
-/// 3050 on sha256d spends a nonce space every eight and a half seconds, so a
-/// card sixty times faster than that one is still inside this.
+/// Miner-requested issuance batches per second: the initial greeting is one
+/// batch, and each request for another job is one. Upstream and timer pushes
+/// do not spend this allowance; miners must receive replacement templates
+/// even if they have just exhausted their request allowance.
 pub const MAX_WORK_PER_SEC: u32 = 4;
 
 /// The pool-wide validation budget, shared by every connection.
@@ -116,7 +114,8 @@ impl Out {
 pub struct Conn {
     peer: String,
     worker: String,
-    greeted: bool,
+    welcome: Option<proto::Welcome>,
+    jobs: JobHistory,
     bad: u32,
     deferred: u32,
     malformed: u32,
@@ -138,7 +137,8 @@ impl Conn {
         Conn {
             peer: String::from(peer),
             worker: String::from("(unauthenticated)"),
-            greeted: false,
+            welcome: None,
+            jobs: JobHistory::default(),
             bad: 0,
             deferred: 0,
             malformed: 0,
@@ -155,26 +155,16 @@ impl Conn {
     }
 
     pub fn greeted(&self) -> bool {
-        self.greeted
+        self.welcome.is_some()
     }
 
     /// Nothing has arrived for a job period.
     ///
-    /// **This is the only thing that re-issues work**, and it was wrong the other
-    /// way first. The code once re-issued on every wake, arguing that "a miner
-    /// that talks constantly works one header for as long as it keeps talking",
-    /// which is not a real problem -- the period sets the cadence and a talkative
-    /// miner is still on the clock.
-    ///
-    /// What it *was* is a bug the abuse check found. Every message re-issued every
-    /// slot, so a miner sending shares generated two jobs per share; thirty-two
-    /// shares against two coins pushed sixty-four jobs through a sixty-four entry
-    /// ring and evicted the job being worked on. The miner's own submissions were
-    /// then answered `stale`. **A busy miner starved itself**, and the busier it
-    /// was the worse it got.
+    /// Reissue on the idle cadence. Ordinary messages must not refresh every
+    /// slot: doing so would age out the jobs the miner is still working on.
     pub fn on_idle(&mut self, pool: &Mutex<Pool>) -> Out {
         let mut out = Out::default();
-        if self.greeted {
+        if self.greeted() {
             // The idle path is what finds a miner set *too hard*. It will never
             // reach a share window, so without a clock the pool would wait
             // forever to discover it asked too much.
@@ -184,7 +174,7 @@ impl Conn {
                     pool.lock().unwrap().remember_bits(&self.worker, slot, b);
                 }
             }
-            issue_all(pool, &self.vd, &mut self.shown, &mut out);
+            issue_all(pool, &mut self.jobs, &self.vd, &mut self.shown, &mut out);
         }
         out
     }
@@ -196,8 +186,8 @@ impl Conn {
     /// than on their own share rate.
     pub fn on_work(&mut self, pool: &Mutex<Pool>) -> Out {
         let mut out = Out::default();
-        if self.greeted {
-            issue_all(pool, &self.vd, &mut self.shown, &mut out);
+        if self.greeted() {
+            issue_all(pool, &mut self.jobs, &self.vd, &mut self.shown, &mut out);
         }
         out
     }
@@ -246,11 +236,7 @@ impl Conn {
                 // is one message and the sender may genuinely be a confused
                 // client.
                 //
-                // Re-greeting under the *same* name is allowed and is a no-op that
-                // re-issues work, since a client retrying its handshake after a
-                // timeout is doing something reasonable and there is nothing to
-                // change.
-                if self.greeted && h.worker != self.worker {
+                if self.greeted() && h.worker != self.worker {
                     out.note(format!(
                         "[pool] {} tried to become {} having greeted as {}",
                         self.peer, h.worker, self.worker
@@ -259,6 +245,12 @@ impl Conn {
                         "{{\"id\":{id},\"result\":null,\"error\":\"this connection already greeted as {}; one worker per connection\"}}\n",
                         self.worker
                     ));
+                    return out;
+                }
+                // Retry the handshake response without replacing any work or
+                // resetting the connection's retargeters.
+                if let Some(w) = &self.welcome {
+                    out.say(proto::encode_welcome(id, w));
                     return out;
                 }
                 // **Can this name be paid?** Asked here because the alternative
@@ -307,14 +299,16 @@ impl Conn {
                     session: self.peer.clone(),
                 };
                 out.say(proto::encode_welcome(id, &w));
-                self.greeted = true;
-                issue_all(pool, &self.vd, &mut self.shown, &mut out);
+                self.welcome = Some(w);
+                if self.allow_work() {
+                    issue_all(pool, &mut self.jobs, &self.vd, &mut self.shown, &mut out);
+                }
             }
             "glados.submit" => {
                 // Before the greeting there is no worker to attribute a share to,
                 // so this is only ever an attempt to skip the handshake and spend
                 // CPU.
-                if !self.greeted {
+                if !self.greeted() {
                     return out.hang_up();
                 }
                 // **Answered, where the other two refusals are not, and the
@@ -368,10 +362,7 @@ impl Conn {
                 // The algorithm is looked up before validating because that is
                 // what the cost depends on -- a sha256d share is 2.4 us on the
                 // machine this was deployed to and a yespower one is 19,000.
-                let algo_name = {
-                    let p = pool.lock().unwrap();
-                    p.algo_of_job(&sh.job)
-                };
+                let algo_name = self.jobs.algo_of_job(&sh.job);
                 let name = algo_name.unwrap_or_else(|| String::from("?"));
                 let admitted = {
                     let mut g = BUDGET.lock().unwrap();
@@ -401,7 +392,7 @@ impl Conn {
                 }
 
                 let began = clock::now_us();
-                let verdict = pool.lock().unwrap().submit(&self.worker, &sh);
+                let verdict = pool.lock().unwrap().submit(&mut self.jobs, &self.worker, &sh);
                 // Timed here rather than estimated anywhere, because assuming this
                 // number is precisely what went wrong: the 7.5 ms in the comment
                 // above was measured on a different machine and the real one is
@@ -438,10 +429,7 @@ impl Conn {
                 // counting rejected ones would let a miner talk its own difficulty
                 // upward by sending noise.
                 if verdict == Verdict::Accepted {
-                    let slot = {
-                        let p = pool.lock().unwrap();
-                        p.slot_of_job(&sh.job)
-                    };
+                    let slot = self.jobs.slot_of_job(&sh.job);
                     if let Some(slot) = slot {
                         if let Some(v) = self.vd.get_mut(slot) {
                             if let Some(b) = v.on_share() {
@@ -451,7 +439,7 @@ impl Conn {
                                 // period: a miner that just proved it is fast
                                 // should not spend another thirty seconds flooding
                                 // at the old difficulty.
-                                issue_all(pool, &self.vd, &mut self.shown, &mut out);
+                                issue_all(pool, &mut self.jobs, &self.vd, &mut self.shown, &mut out);
                             }
                         }
                     }
@@ -486,18 +474,16 @@ impl Conn {
                 // answer is a genuinely different search either way -- and
                 // re-issuing every slot on every request is the exact shape of the
                 // churn bug the abuse test found.
-                if !self.greeted {
+                if !self.greeted() {
                     return out.hang_up();
                 }
-                self.tick_window();
-                self.works_this_second += 1;
-                if self.works_this_second > MAX_WORK_PER_SEC {
+                if !self.allow_work() {
                     return out;
                 }
                 let Some(slot) = params.and_then(proto::parse_work) else {
                     return out;
                 };
-                let job = wire_job(&mut pool.lock().unwrap(), &self.vd, &mut self.shown, slot);
+                let job = wire_job(&mut pool.lock().unwrap(), &mut self.jobs, &self.vd, &mut self.shown, slot);
                 // Silence when there is nothing to give. An upstream coin with no
                 // template yet yields no job, and inventing one would put a miner
                 // on a search that can never pay.
@@ -513,6 +499,15 @@ impl Conn {
         out
     }
 
+    fn allow_work(&mut self) -> bool {
+        self.tick_window();
+        if self.works_this_second >= MAX_WORK_PER_SEC {
+            return false;
+        }
+        self.works_this_second += 1;
+        true
+    }
+
     /// Restart the one-second rate window when it has run out.
     fn tick_window(&mut self) {
         let now = clock::now_ms();
@@ -525,11 +520,11 @@ impl Conn {
 }
 
 /// Fresh work on every slot a miner is shown, at each slot's own difficulty.
-fn issue_all(pool: &Mutex<Pool>, vd: &[VarDiff], shown: &mut Option<usize>, out: &mut Out) {
+fn issue_all(pool: &Mutex<Pool>, jobs: &mut JobHistory, vd: &[VarDiff], shown: &mut Option<usize>, out: &mut Out) {
     let jobs: Vec<proto::Job> = {
         let mut p = pool.lock().unwrap();
         let n = if p.switched().is_some() { 1 } else { p.slots() };
-        (0..n).filter_map(|s| wire_job(&mut p, vd, shown, s)).collect()
+        (0..n).filter_map(|s| wire_job(&mut p, jobs, vd, shown, s)).collect()
     };
     for j in jobs {
         out.say(proto::encode_job(&j));
@@ -541,7 +536,7 @@ fn issue_all(pool: &Mutex<Pool>, vd: &[VarDiff], shown: &mut Option<usize>, out:
 /// Switched, wire slot 0 is whichever pool slot is active and every other wire
 /// slot is nothing. The job is built for the pool slot -- its algorithm, its
 /// upstream, its difficulty -- and only the number on the wire is rewritten.
-fn wire_job(p: &mut Pool, vd: &[VarDiff], shown: &mut Option<usize>, wire: u32) -> Option<proto::Job> {
+fn wire_job(p: &mut Pool, jobs: &mut JobHistory, vd: &[VarDiff], shown: &mut Option<usize>, wire: u32) -> Option<proto::Job> {
     let slot = match p.switched() {
         Some(a) if wire == 0 => a as u32,
         Some(_) => return None,
@@ -555,7 +550,7 @@ fn wire_job(p: &mut Pool, vd: &[VarDiff], shown: &mut Option<usize>, wire: u32) 
         .get(slot as usize)
         .map(|v| v.bits())
         .unwrap_or_else(|| p.start_bits(slot as usize));
-    let mut j = p.make_job(slot, bits)?;
+    let mut j = p.make_job(jobs, slot, bits)?;
     if p.switched().is_some() {
         j.slot = 0;
         // Clean when the active slot moved under this miner, since its previous
