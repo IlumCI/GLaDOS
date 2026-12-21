@@ -629,7 +629,7 @@ export class Pool {
     let backoff = 2000;
     while (this.conns.size > 0) {
       try {
-        u.sock = connect(u.where);
+        u.sock = connect(u.where, { secureTransport: "on" });
         u.writer = u.sock.writable.getWriter();
         if (!this.upDeliver(u, this.core.upOpen(u.i))) {
           const reader = u.sock.readable.getReader();
