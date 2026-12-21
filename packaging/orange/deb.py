@@ -463,11 +463,22 @@ def rearrange(root):
         src = tree_dir(root, top)
         if src is not None:
             target = tree_dir(root, dst, create=True)
+            src_real = os.path.realpath(src)
+            target_real = os.path.realpath(target)
             for e in os.listdir(src):
+                if (not e) or e in (".", "..") or ("/" in e) or ("\\" in e):
+                    die(f"the package has an invalid path entry: {top}/{e}")
+                src_entry = os.path.join(src, e)
                 dest = os.path.join(target, e)
+                src_entry_real = os.path.realpath(src_entry)
+                dest_real = os.path.realpath(dest)
+                if os.path.commonpath([src_real, src_entry_real]) != src_real:
+                    die(f"the package path escapes {top}: {top}/{e}")
+                if os.path.commonpath([target_real, dest_real]) != target_real:
+                    die(f"the package path escapes {dst}: {dst}/{e}")
                 if os.path.lexists(dest):
                     die(f"the package has both {top}/{e} and {dst}/{e}, which are one path here")
-                os.rename(os.path.join(src, e), dest)
+                os.rename(src_entry, dest)
             os.rmdir(src)
     multi = tree_dir(root, MULTIARCH)
     return multi is not None and any(f.endswith(".so") or ".so." in f for f in os.listdir(multi))
