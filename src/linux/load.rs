@@ -441,7 +441,14 @@ pub const INTERPRETERS: &[(&str, &str)] = &[
 pub fn installed() -> Vec<(&'static str, &'static str, bool)> {
     INTERPRETERS
         .iter()
-        .map(|&(path, what)| (path, what, crate::sysbox::blob_len(path).is_some()))
+        .map(|&(path, what)| {
+            let present = if super::disk::claims(path) {
+                matches!(super::disk::lookup(path), Some(Some(n)) if !n.is_dir)
+            } else {
+                super::ns::blob_len(path).is_some()
+            };
+            (path, what, present)
+        })
         .collect()
 }
 
@@ -522,10 +529,8 @@ pub fn load(bytes: &[u8], args: &[&str]) -> Result<Guest, &'static str> {
     let prog = place(bytes, virt.then_some(lay.image))?;
     let (img, base, lo, span) = (&prog.img, prog.base, prog.lo, prog.span);
 
-    // The interpreter, if the program named one. Read through `sysbox` rather
-    // than through `fs::resolve`, because there is no guest yet to have a
-    // working directory: `PT_INTERP` is always absolute, and a relative one
-    // would be a file resolved against nothing.
+    // The interpreter, if the program named one. Use the guest namespace
+    // from its root: there is no guest working directory yet.
     let interp = match img.interp.as_deref() {
         None => None,
         Some(path) => {

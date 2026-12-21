@@ -399,8 +399,10 @@ def stage() -> int:
             missing.append(src)
             continue
         (out / flat).write_bytes(f.read_bytes())
-        print(f"  {flat:14s} {f.stat().st_size:>10,} B   -> {dst}")
-        lines.append(f'"fat get /{flat.upper()} {dst}"')
+        # fat get writes to the kernel namespace. Only /tmp is shared here.
+        backing = dst if dst.startswith("/tmp/") else f"/linux/root{dst}"
+        print(f"  {flat:14s} {f.stat().st_size:>10,} B   -> {backing}")
+        lines.append(f'"fat get /{flat.upper()} {backing}"')
     if missing:
         print("\n  not fetched yet, run `libc.py fetch`:")
         for m in missing:
