@@ -19,9 +19,13 @@ import net from "node:net";
 const args = process.argv.slice(2);
 const opt = (k, d) => (args.includes(k) ? args[args.indexOf(k) + 1] : d);
 const port = Number(opt("--listen", 3337));
-const target = opt("--to", "");
-if (!/^wss?:\/\//.test(target)) {
+const target = URL.parse(opt("--to", ""));
+if (target?.protocol !== "wss:") {
   console.error("usage: bridge.mjs --listen PORT --to wss://host/mine");
+  process.exit(2);
+}
+if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
+  console.error("bridge.mjs requires TLS certificate verification");
   process.exit(2);
 }
 
