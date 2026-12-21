@@ -542,10 +542,30 @@ saying less than a green boot on a full image.
 
 ## What this does not do yet
 
-**No TLS.** Worker names travel in the clear and anything on the path can
-rewrite a job. The kernel has one TLS session and the updater owns it, so this
-is a real limitation rather than a setting -- see `design/pool.md`. Until it is
-fixed, a miner on an untrusted network is trusting the network.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f4dcd05ae40261337118a31f97266169f97611638c125e1923c18c497d3b9161 -->
+
+**Native TCP has no TLS.** The kernel miner still needs a trusted network
+path for native TCP (see `design/pool.md`). The standalone `glados-miner`
+accepts only literal loopback endpoints. For remote mining, run the forwarder
+on the same machine as the miner:
+
+- For the edge pool, run
+  `node pool/edge/bridge.mjs --listen 3337 --to wss://POOL_HOST/mine`
+  with Node.js 22 or newer. The bridge uses Node's TLS certificate and
+  hostname checks.
+- For a native pool, bind the daemon to `127.0.0.1:3334` on the pool host
+  and use SSH local forwarding. First verify and provision the pool host key
+  in your SSH known hosts file through a trusted channel, then run
+  `ssh -N -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:3337:127.0.0.1:3334 USER@POOL_HOST`.
+
+For either forwarder, use `glados-miner --pool 127.0.0.1:3337 --worker NAME`.
+A miner running on the pool host can still connect directly to the daemon's
+loopback address. The miner trusts the local process listening on the chosen
+port; keep the listener local and run it on a trusted host.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **The ledger survives a restart, but only if you pass `--ledger`.** Without it
 the tally is in memory and a restart begins at zero. With it the file is read

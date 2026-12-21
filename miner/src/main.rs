@@ -1,7 +1,7 @@
 //! A miner that speaks the pool's protocol and hashes on whatever is fastest.
 //!
 //! ```text
-//! glados-miner --pool HOST:PORT --worker NAME [--xpu PATH] [--cpu]
+//! glados-miner --pool 127.0.0.1:PORT --worker NAME [--xpu PATH] [--cpu]
 //! ```
 //!
 //! The point of this program is that the pool has never had a second kind of
@@ -35,7 +35,7 @@
 //! the kernel launch itself.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -421,7 +421,13 @@ fn main() {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--pool" => pool = it.next().cloned().unwrap_or(pool),
+            "--pool" => {
+                let Some(addr) = it.next() else {
+                    eprintln!("--pool requires a loopback IP and port");
+                    std::process::exit(2);
+                };
+                pool = addr.clone();
+            }
             "--worker" => worker = it.next().cloned().unwrap_or(worker),
             "--xpu" => xpu_path = it.next().cloned().unwrap_or(xpu_path),
             "--cpu" => force_cpu = true,
@@ -448,8 +454,9 @@ fn main() {
             }
             "-h" | "--help" => {
                 println!(
-                    "glados-miner --pool HOST:PORT --worker NAME [--xpu PATH] [--cpu] \
-                     [--batch N] [--weight COIN:N]..."
+                    "glados-miner --pool 127.0.0.1:PORT --worker NAME [--xpu PATH] [--cpu] \
+                     [--batch N] [--weight COIN:N]...\n\
+                     Use a loopback IP (IPv4 or IPv6) and an authenticated local tunnel for remote pools."
                 );
                 return;
             }
@@ -459,6 +466,16 @@ fn main() {
             }
         }
     }
+
+    // Parse a numeric address once; the connection must use the exact address
+    // checked here, with no hostname lookup on startup or reconnect.
+    let pool = match pool.parse::<SocketAddr>() {
+        Ok(addr) if addr.ip().is_loopback() => addr,
+        _ => {
+            eprintln!("--pool requires a loopback IP and port (e.g. 127.0.0.1:3334 or [::1]:3334); use an authenticated local tunnel for a remote pool");
+            std::process::exit(2);
+        }
+    };
 
     let mut backend: Box<dyn Backend> = if force_cpu {
         Box::new(Cpu { hasher: None, header: [0u8; 80], target: U256::ZERO })
@@ -490,7 +507,7 @@ fn main() {
     let mut backoff = std::time::Duration::from_secs(2);
     loop {
         let began = std::time::Instant::now();
-        match run(&pool, &worker, backend.as_mut(), &weights) {
+        match run(pool, &worker, backend.as_mut(), &weights) {
             Ok(()) => eprintln!("[miner] disconnected; reconnecting in {}s", backoff.as_secs()),
             Err(e) => eprintln!("[miner] {e}; retrying in {}s", backoff.as_secs()),
         }
@@ -503,7 +520,7 @@ fn main() {
 }
 
 fn run(
-    pool: &str,
+    pool: SocketAddr,
     worker: &str,
     backend: &mut dyn Backend,
     weights: &[(String, u32)],
