@@ -125,10 +125,20 @@ and plug in Ethernet, or share your phone's connection over USB.</p>
 
 <h2 class="sect">Choose what you're paid in</h2>
 
-<p>Type a code on the mining screen and press Enter. The miner restarts and
-mines for what you picked. Or set the <code>reward</code> line in
-<code>GLADOS/MINER.TXT</code>, like <code>reward metals</code>. Either way it's
-remembered on that PC.</p>
+<p>Select a payout asset and sign the change with the wallet you mine to.
+This applies to every miner using that wallet. If you previously chose an
+asset on a miner, confirm it here; until then, the pool pays in $GLaDOS.
+Older miner screens can still show their local choice.</p>
+
+<label for="reward-asset">Payout asset</label>
+<select id="reward-asset">
+<option value="glados">$GLaDOS</option>
+<option>nvda</option><option>spcx</option><option>googl</option>
+<option>amzn</option><option>gme</option><option>spy</option>
+<option>chips</option><option>os</option><option>index</option><option>metals</option>
+</select>
+<button type="button" id="reward-sign">Sign payout choice</button>
+<p id="reward-status" role="status"></p>
 
 <table class="data">
 <tr><th><code>glados</code></th><td>$GLaDOS (the default)</td></tr>
@@ -138,8 +148,6 @@ remembered on that PC.</p>
 <tr><th><code>index</code></th><td>The S&amp;P 500 and Nasdaq-100</td></tr>
 <tr><th><code>metals</code></th><td>Gold, silver and oil</td></tr>
 </table>
-
-<div class="shot"><img src="../img/pool/mining-nvda.webp" alt="The miner's mining screen after choosing NVIDIA: YOU ARE MINING NVDA, with the hashrate, shares, uptime, status LIVE and paid to the wallet in NVIDIA" width="1280" height="720" loading="lazy" decoding="async"><div class="cap"><b>Paid in NVIDIA.</b> After typing <code>nvda</code>, the screen says what you're mining. Captured from the real ISO running in QEMU.</div></div>
 
 <h2 class="sect">How you get paid</h2>
 
@@ -171,6 +179,41 @@ Also published as <a href="https://pool.aperture.institute/payouts.json">payouts
 <script>
 (function () {
   var POOL = "https://pool.aperture.institute";
+  var rewardSign = document.getElementById("reward-sign");
+  var rewardStatus = document.getElementById("reward-status");
+  rewardSign.onclick = async function () {
+    var wallet = window.ethereum;
+    if (!wallet || !wallet.request) {
+      rewardStatus.textContent = "Open this page in a browser with an Ethereum wallet.";
+      return;
+    }
+    var asset = document.getElementById("reward-asset").value;
+    rewardSign.disabled = true;
+    rewardStatus.textContent = "Connect the wallet you mine to.";
+    try {
+      var [address] = await wallet.request({ method: "eth_requestAccounts" });
+      if (!address) throw new Error("No wallet account selected.");
+      var url = POOL + "/reward";
+      var challenge = await fetch(url + "?" + new URLSearchParams({ address, asset }));
+      var data = await challenge.json();
+      if (!challenge.ok) throw new Error(data.error);
+      rewardStatus.textContent = "Check the wallet and asset in your wallet's signing prompt.";
+      var bytes = new TextEncoder().encode(data.message);
+      var hex = "0x" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+      var signature = await wallet.request({ method: "personal_sign", params: [hex, address] });
+      var res = await fetch(url, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address, asset, revision: data.revision, expires: data.expires, signature }),
+      });
+      var saved = await res.json();
+      if (!res.ok) throw new Error(saved.error);
+      rewardStatus.textContent = "Saved payout choice: " + saved.asset + ". Normal payout eligibility still applies.";
+    } catch (e) {
+      rewardStatus.textContent = e.message || "Could not save the payout choice.";
+    } finally {
+      rewardSign.disabled = false;
+    }
+  };
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]; }); }
   function set(id, html) { var e = document.getElementById(id); if (e) e.innerHTML = html; }
   function when(ms) {

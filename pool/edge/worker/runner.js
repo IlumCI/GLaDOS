@@ -599,15 +599,10 @@ export class Treasury {
     const names = [...[...Array(n).keys()].map((i) => (i === 0 ? "main" : `shard-${i}`)), ...[...Array(gpu).keys()].map((i) => `gpu-${i}`)];
     const total = new Map();
     const add = (m) => { for (const [a, w] of m) total.set(a, (total.get(a) || 0n) + w); };
-    // Each wallet's reward choice, from the shard its work is on. One address
-    // always routes to one shard, so there is one answer per address.
-    const choices = new Map();
-    const choose = (o) => { for (const [a, c] of Object.entries(o || {})) choices.set(a.toLowerCase(), rewardOf(c)); };
     // A shard that does not answer fails the epoch rather than leaving its
     // miners out of it: they would be refused this epoch's pay for nothing.
     await Promise.all(names.map(async (name) => {
       if (name === "main") {
-        if (this.pool.rewards) choose(Object.fromEntries(await this.pool.rewards()));
         return add(workByAddress(parseLedger(this.pool.core.ledger(1, Math.floor(this.now() / 1000)))));
       }
       const stub = env.POOL.get(env.POOL.idFromName(name));
@@ -618,11 +613,8 @@ export class Treasury {
         return add(workByAddress(parseLedger(await r.text())));
       }
       if (!r.ok) throw new Transient(`shard ${name} answered ${r.status}`);
-      const text = await r.text();
-      add(parseWork(text));
-      try { choose(JSON.parse(text).rewards); } catch {}
+      add(parseWork(await r.text()));
     }));
-    this.choices = choices;
     return total;
   }
 
@@ -667,7 +659,7 @@ export class Treasury {
     // Weighed by what each wallet chose: a basket wallet costs a send per
     // token, and the payout plans for every leg the menu has, so whatever the
     // mix of choices the one transaction stays under the gas cap.
-    const choices = this.choices || new Map();
+    const choices = this.pool.rewards ? await this.pool.rewards(considered) : new Map();
     const cfg = this.cfg;
     const legReserve = Object.values(MENU).reduce((g, m) => g + (m.tokens.length ? m.tokens.length * cfg.v3LegGas : cfg.v2LegGas), 0);
     // A wallet's legs are its *effective* reward: under the gate it is paid in

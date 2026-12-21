@@ -297,9 +297,10 @@ epoch admits wallets most-work-first until one transaction's budget (24M of
 4663's 32M) is spent, and the rest carry. Measured in the simulator at 3,000
 miners, 80% choosing stocks: 72-107 wallets a payout, the heaviest 16.8M gas.
 
-**The choice travels in `glados.hello`** as a `reward` field beside the worker
-name, is stored per address on the shard that address routes to, and reaches
-the treasury in `/work.json`. On a miner it comes from `reward <code>` in
-`GLADOS/MINER.TXT`, else the choice saved in the PC's firmware
-(`GladosReward`), else $GLaDOS; typing a code on the mining screen saves it and
-restarts, as a new address does.
+**The wallet signs its choice on the pool page.** The signature names the
+wallet and asset and expires after five minutes. The treasury shard advances
+the wallet's revision in the same storage transaction that saves the choice,
+so a signed update cannot be used twice. The same choice applies to work
+across CPU and GPU shards. Earlier choices came from unsigned mining
+greetings and must be confirmed again; absent a signed choice, the pool pays
+in $GLaDOS.
