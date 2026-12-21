@@ -610,12 +610,10 @@ class World {
   // What /work.json answers for a shard.
   workDoc(shard) {
     const work = {};
-    const rewards = {};
     for (const m of this.miners) if (this.onShard(m, shard)) {
       work[m.addr] = this.part(m, shard).toString();
-      if (this.choices.has(m.addr)) rewards[m.addr] = this.choices.get(m.addr);
     }
-    return JSON.stringify({ work, rewards });
+    return JSON.stringify({ work });
   }
   ledgerDoc(shard) {
     const part = (m) => this.part(m, shard);
@@ -669,7 +667,7 @@ async function run({ seed, faults, ticks, calm = 600, mode = "live", env = {} })
            } }) } },
     ctx: { storage },
     core: { ledger: () => w.ledgerDoc(0) },
-    rewards: async () => new Map(w.miners.filter((m) => w.onShard(m, 0) && w.choices.has(m.addr)).map((m) => [m.addr, w.choices.get(m.addr)])),
+    rewards: async (addresses) => new Map([...addresses].filter((a) => w.choices.has(a)).map((a) => [a, w.choices.get(a)])),
     log: (l) => logs.push(`${w.now} ${l}`),
     treasury: async () => w.keys,
   };

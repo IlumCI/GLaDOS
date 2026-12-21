@@ -1,8 +1,8 @@
 // What a miner can choose to be paid in, and how each choice is bought.
 //
-// One table, read by the gate (which records a wallet's choice from its hello),
+// One table, read by the wallet preference handler,
 // the treasury (which buys and sends it) and the tests. The kernel miner carries
-// the same codes in src/mine/reward.rs; rewards.test.mjs reads that file and
+// the same codes in src/mine/reward.rs; plan.test.mjs reads that file and
 // fails if the two lists drift.
 //
 // **Every token here was checked on chain 4663 on 2026-10-01**, by enumerating

@@ -43,7 +43,8 @@ import { parseLedger, workByAddress } from "./epoch.js";
 import { readerData, readerDecode, READ_MAX } from "./reader.js";
 import { textChunks, loadText } from "./chunks.js";
 import { Treasury } from "./runner.js";
-import { rewardOf, DEFAULT as DEFAULT_REWARD } from "./rewards.js";
+import { DEFAULT as DEFAULT_REWARD } from "./rewards.js";
+import { rewardChoices, rewardPreference } from "./reward-preference.js";
 
 // For refusals a person reads on a miner's screen: 0x6ef4...527d.
 const short = (a) => `${a.slice(0, 6)}...${a.slice(-4)}`;
@@ -167,7 +168,7 @@ export default {
     }
     // The treasury lives in shard 0 -- "main", the one object that existed
     // before sharding -- so there is exactly one place the keys are.
-    if (url.pathname === "/treasury" || url.pathname === "/payouts.json") {
+    if (url.pathname === "/treasury" || url.pathname === "/payouts.json" || url.pathname === "/reward") {
       return stub(0).fetch(request);
     }
     // Progress goes to a Durable Object of its own, not shard 0. Shard 0 is held
@@ -298,10 +299,10 @@ export class Pool {
     // top-level router never sends a request here.
     if (url.pathname === "/work.json") {
       const work = workByAddress(parseLedger(this.core.ledger(1, Math.floor(Date.now() / 1000))));
-      const m = await this.rewards();
-      const rewards = {};
-      for (const a of work.keys()) if (m.has(a)) rewards[a] = m.get(a);
-      return Response.json({ work: Object.fromEntries([...work].map(([a, w]) => [a, w.toString()])), rewards });
+      return Response.json({ work: Object.fromEntries([...work].map(([a, w]) => [a, w.toString()])) });
+    }
+    if (url.pathname === "/reward") {
+      return rewardPreference(request, this.ctx.storage, this.ctx.id.toString());
     }
     if (url.pathname === "/status") {
       return Response.json({ slots: this.slots, connections: this.conns.size, tallies: this.tallies ?? null, maxTallies: MAX_TALLIES });
@@ -371,11 +372,8 @@ export class Pool {
         return;
       }
       const lines = text.split("\n").filter((l) => l.trim());
-      // What this wallet chose to be paid in, recorded from every greeting,
-      // gated or not: the latest hello for an address is its choice. The same
-      // greeting names the address this socket is for, so the revenue push
-      // knows where to send.
-      for (const l of lines) if (l.includes("glados.hello")) { this.noteReward(l); this.noteConn(server, l); }
+      // The greeting names the socket's address for the revenue push.
+      for (const l of lines) if (l.includes("glados.hello")) this.noteConn(server, l);
       if (!gate.passed) {
         gate.queue.push(...lines);
         if (gate.checking) return;
@@ -461,43 +459,8 @@ export class Pool {
     return this.keys;
   }
 
-  // **The door check, where a miner connects.** It turns away only what can
-  // never be paid: a worker name that is not a wallet, and a contract address
-  // (a transfer to the WETH/GLADOS pair reverts the whole payout for everyone).
-  // The holding minimum is *not* a door check any more -- a wallet under it
-  // mines and is paid in $GLaDOS; holding GATE_MIN only unlocks the RWA reward
-  // choices, which the epoch build decides on the balance at payout time.
-  //
-  // Answers a refusal to send, or null. An unreadable balance admits: the read
-  // here only spares a contract from mining for nothing, and the one read that
-  // decides both pay and reward runs again at every epoch, on the balance as it
-  // is then.
-  // **A wallet's reward choice, per address, in this shard's storage.** Every
-  // worker of one address lands on this shard (shardFor hashes the address),
-  // so the choice lives beside the work it pays for. The latest greeting wins:
-  // a miner switching choice on the mining screen reconnects with the new one.
-  // $GLADOS is stored as absence, so the common case costs nothing.
-  async rewards() {
-    if (!this.rewardMap) {
-      const m = new Map();
-      for (const [k, v] of await this.ctx.storage.list({ prefix: "reward." })) m.set(k.slice(7), v);
-      this.rewardMap = m;
-    }
-    return this.rewardMap;
-  }
-
-  async noteReward(hello) {
-    let worker = "", reward;
-    try { const p = JSON.parse(hello).params || {}; worker = p.worker || ""; reward = p.reward; } catch { return; }
-    const head = worker.split(".")[0];
-    if (!/^0x[0-9a-fA-F]{40}$/.test(head)) return;
-    const addr = head.toLowerCase();
-    const code = rewardOf(reward);
-    const m = await this.rewards();
-    if ((m.get(addr) || DEFAULT_REWARD) === code) return;
-    if (code === DEFAULT_REWARD) { m.delete(addr); await this.ctx.storage.delete(`reward.${addr}`); }
-    else { m.set(addr, code); await this.ctx.storage.put(`reward.${addr}`, code); }
-    this.log(`[reward] ${addr} is paid in ${code}`);
+  rewards(addresses) {
+    return rewardChoices(this.ctx.storage, addresses);
   }
 
   noteConn(ws, hello) {
@@ -516,7 +479,7 @@ export class Pool {
     if (!this.runsTreasury || this.conns.size === 0) return;
     const earn = await this.treasurer.earnQuote().catch(() => null);
     if (!earn || !earn.byCode) return;
-    const rewards = await this.rewards();
+    const rewards = await this.rewards(this.connAddr.values());
     // The same payout facts ride on every miner's message: the last
     // distribution's recipient count, the cadence, and when it last paid.
     const recipients = earn.recipients || 0, epochMs = earn.epochMs || 0, lastAt = earn.lastAt ?? null;
@@ -533,6 +496,17 @@ export class Pool {
     }
   }
 
+  // **The door check, where a miner connects.** It turns away only what can
+  // never be paid: a worker name that is not a wallet, and a contract address
+  // (a transfer to the WETH/GLADOS pair reverts the whole payout for everyone).
+  // The holding minimum is *not* a door check any more -- a wallet under it
+  // mines and is paid in $GLaDOS; holding GATE_MIN only unlocks the RWA reward
+  // choices, which the epoch build decides on the balance at payout time.
+  //
+  // Answers a refusal to send, or null. An unreadable balance admits: the read
+  // here only spares a contract from mining for nothing, and the one read that
+  // decides both pay and reward runs again at every epoch, on the balance as it
+  // is then.
   async gate(hello) {
     let worker = "";
     try { worker = JSON.parse(hello).params.worker || ""; } catch {}
