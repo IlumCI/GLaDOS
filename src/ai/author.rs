@@ -331,7 +331,7 @@ pub fn look(w: &Work) -> Vec<check::Verdict> {
             stripped.push('\n');
         }
     }
-    let p = check::check_panel(&stripped);
+    let p = check::check_panel(&w.name, &stripped);
     if !p.ok {
         return alloc::vec![p];
     }

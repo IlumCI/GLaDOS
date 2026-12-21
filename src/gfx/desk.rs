@@ -422,7 +422,12 @@ static DESK: Racy<Option<Desktop>> = Racy::new(None);
 /// Locked: the shell drains it while the compositor (a key, a click) and
 /// other tasks push. It was a `Racy`, which was a promise that only one task
 /// ever touched it, and the compositor routing keys made that untrue.
-static PENDING: crate::sync::Spin<Vec<String>> = crate::sync::Spin::new(Vec::new());
+static PENDING: crate::sync::Spin<Vec<Pending>> = crate::sync::Spin::new(Vec::new());
+
+pub(crate) enum Pending {
+    Shell(String),
+    App(crate::app::PanelCall),
+}
 
 /// How many queued commands are kept.
 ///
@@ -432,31 +437,20 @@ static PENDING: crate::sync::Spin<Vec<String>> = crate::sync::Spin::new(Vec::new
 /// press handler cannot grow the heap.
 const PENDING_CAP: usize = 8;
 
-/// Ask for a command to be run as though it had been typed.
-///
-/// The one way in from outside this module, so there stays exactly one path
-/// from "a command should run" to "a command ran" -- the property the panel
-/// dispatch was built around, and one a second setter would quietly end.
-///
-/// **A queue and not a slot.** It was `Option<String>`, so a second press
-/// before the shell's idle loop took a turn overwrote the first and the first
-/// was gone with nothing said. That was survivable while the AI windows had
-/// six buttons between them and is not now.
-///
-/// Full drops the *newest* and says so. The alternative -- pushing the oldest
-/// out -- is the bug this replaces, arriving one command later.
+/// Ask for a builtin command to be run as though it had been typed.
 pub fn queue_command(cmd: &str) {
-    let full = {
-        let mut q = PENDING.lock_irq();
-        let full = q.len() >= PENDING_CAP;
-        if !full {
-            q.push(String::from(cmd));
-        }
-        full
-    };
-    // Said outside the lock: printing takes the console's.
-    if full {
-        crate::kprintln!("  (queue full -- '{}' dropped)", cmd);
+    enqueue(Pending::Shell(String::from(cmd)));
+}
+
+/// Keep presses in order. When full, refuse the newest and report it outside
+/// the queue lock, since printing takes the console's lock.
+fn enqueue(pending: Pending) {
+    let mut q = PENDING.lock_irq();
+    if q.len() < PENDING_CAP {
+        q.push(pending);
+    } else {
+        drop(q);
+        crate::kprintln!("  (queue full -- action dropped)");
     }
 }
 
@@ -2085,14 +2079,14 @@ pub fn selftest() -> bool {
         }
         claim("the queue fills to its cap and no further", pending_len() == PENDING_CAP);
         let first = take_pending();
-        claim("and the oldest press is the one that survives", first.as_deref() == Some("q0"));
+        claim("and the oldest press is the one that survives", matches!(&first, Some(Pending::Shell(cmd)) if cmd == "q0"));
         let mut last = first;
         while let Some(n) = take_pending() {
             last = Some(n);
         }
         claim(
             "while the one past the cap was refused",
-            last.as_deref() == Some(&alloc::format!("q{}", PENDING_CAP - 1)[..]),
+            matches!(last, Some(Pending::Shell(cmd)) if cmd == alloc::format!("q{}", PENDING_CAP - 1)),
         );
         claim("and draining leaves it empty", pending_len() == 0);
     }
@@ -3284,6 +3278,10 @@ fn act_on(step: ui::Step) {
         ui::Step::Do(Action::Run(cmd)) => {
             focus_terminal();
             queue_command(&cmd);
+        }
+        ui::Step::Do(Action::Call(call)) => {
+            focus_terminal();
+            enqueue(Pending::App(call));
         }
         ui::Step::Do(Action::Browse(route)) => {
             if let Some((title, panel)) = ui::panel_for_route(&route) {
@@ -7057,32 +7055,14 @@ pub fn key(k: u8) -> Route {
             });
             match step {
                 Some(ui::Step::Redraw) => super::render::invalidate(),
-                Some(ui::Step::Close) => close_focused(),
-                Some(ui::Step::Do(Action::Run(cmd))) => {
-                    focus_terminal();
-                    queue_command(&cmd);
-                }
-                // Navigation replaces the panel where it stands. The window
-                // keeps its geometry, its place in the z-order and the
-                // keyboard -- browsing is not opening something, and a browser
-                // that jumped to the front of the stack on every keystroke
-                // would be unusable.
-                Some(ui::Step::Do(Action::Browse(route))) => {
-                    // The desktop resolves a route without knowing what kind
-                    // of app is on the other end of it.
-                    if let Some((title, panel)) = ui::panel_for_route(&route) {
-                        let kind = route.split(':').next().unwrap_or("");
-                        with(|d| {
-                            if let Some(f) = d.focus() {
-                                d.windows[f].title = title;
-                                d.windows[f].icon = panel_icon(kind);
-                                d.windows[f].content = Content::Panel(panel);
-                            }
-                        });
+                Some(step) => {
+                    let navigates = matches!(&step, ui::Step::Do(Action::Browse(_)));
+                    act_on(step);
+                    if navigates {
                         super::render::invalidate();
                     }
                 }
-                _ => {}
+                None => {}
             }
             Route::Handled
         }
@@ -7385,7 +7365,7 @@ pub fn redraw_over_terminal() {
     let _ = overlapped;
 }
 
-pub fn take_pending() -> Option<String> {
+pub(crate) fn take_pending() -> Option<Pending> {
     let mut q = PENDING.lock_irq();
     if q.is_empty() {
         return None;

@@ -72,27 +72,13 @@ impl ParseError {
 }
 
 /// Where a document came from, which decides what its actions may do.
-///
-/// This is the difference between a sandbox and a decoration. An `Action` is a
-/// shell command line: it reaches `PENDING` and then `shell::execute`, which
-/// knows nothing about capabilities. So `Action::Run("reboot")` inside a stored
-/// document would walk straight past any gate placed in the interpreter. A
-/// document the machine wrote is therefore restricted at the point it is read,
-/// where the restriction cannot be bypassed by anything downstream.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
+#[derive(Clone, Copy)]
+pub enum Origin<'a> {
     /// Compiled into the kernel, written by a person. Unrestricted.
     Builtin,
-    /// Loaded from the namespace. Restricted.
-    Stored,
+    /// Loaded from the namespace and bound to the owner supplied by the loader.
+    Stored(&'a str),
 }
-
-/// The one command prefix a stored document may invoke.
-///
-/// Everything an application does goes through its own dispatcher, so the set
-/// of things a generated panel can run is the set of functions in its own
-/// program -- not the shell's vocabulary.
-const STORED_PREFIX: &str = "app ";
 
 /// Whether a generated panel's text can actually be put on screen.
 ///
@@ -122,39 +108,55 @@ fn render_action(a: &Action) -> String {
     match a {
         Action::Run(c) => alloc::format!("run {}", c),
         Action::Apply(c) => alloc::format!("apply {}", c),
+        Action::Call(call) => match &call.argument {
+            Some(arg) => alloc::format!("run app {} {} {}", call.owner, call.function, arg),
+            None => alloc::format!("run app {} {}", call.owner, call.function),
+        },
+        Action::ApplyCall(call) => alloc::format!("apply app {} {}", call.owner, call.function),
         Action::Browse(r) => alloc::format!("browse {}", r),
         Action::Close => "close".to_string(),
         Action::None => "none".to_string(),
     }
 }
 
-fn parse_action(line: usize, s: &str, origin: Origin) -> Result<Action, ParseError> {
-    let (verb, rest) = match s.split_once(' ') {
-        Some((v, r)) => (v, r),
-        None => (s, ""),
-    };
-    let a = match verb {
-        "run" => Action::Run(rest.to_string()),
-        "apply" => Action::Apply(rest.to_string()),
-        "browse" => Action::Browse(rest.to_string()),
-        "close" if rest.is_empty() => Action::Close,
-        "none" if rest.is_empty() => Action::None,
-        _ => return Err(ParseError::at(line, "unknown action")),
-    };
-    if origin == Origin::Stored && !stored_admits(&a) {
-        return Err(ParseError::at(
-            line,
-            "a stored panel may only run its own program, browse an app, or close",
-        ));
+pub(crate) fn parse_action(line: usize, s: &str, origin: Origin<'_>) -> Result<Action, ParseError> {
+    let (verb, rest) = s.split_once(' ').unwrap_or((s, ""));
+    if let Origin::Stored(owner) = origin {
+        match verb {
+            "run" | "apply" => {
+                let invalid = || ParseError::at(line, "expected a call to this app's function");
+                let (name, tail) = rest.strip_prefix("app ")
+                    .and_then(|payload| payload.split_once(' '))
+                    .ok_or_else(invalid)?;
+                let (function, argument) = match tail.split_once(' ') {
+                    Some((f, arg)) => (f, Some(arg)),
+                    None => (tail, None),
+                };
+                if name != owner || !crate::app::valid_panel_owner(owner)
+                    || !crate::app::valid_function_name(function)
+                    || (verb == "apply" && argument.is_some())
+                {
+                    return Err(invalid());
+                }
+                let call = crate::app::PanelCall {
+                    owner: owner.to_string(),
+                    function: function.to_string(),
+                    argument: argument.map(str::to_string),
+                };
+                return Ok(if verb == "apply" { Action::ApplyCall(call) } else { Action::Call(call) });
+            }
+            "browse" if rest.strip_prefix("app:").is_some_and(crate::app::valid_panel_owner) => {}
+            "close" | "none" => {}
+            _ => return Err(ParseError::at(line, "expected an app call, app browse, close or none")),
+        }
     }
-    Ok(a)
-}
-
-fn stored_admits(a: &Action) -> bool {
-    match a {
-        Action::Run(c) | Action::Apply(c) => c.starts_with(STORED_PREFIX),
-        Action::Browse(r) => r.starts_with("app:"),
-        Action::Close | Action::None => true,
+    match verb {
+        "run" => Ok(Action::Run(rest.to_string())),
+        "apply" => Ok(Action::Apply(rest.to_string())),
+        "browse" => Ok(Action::Browse(rest.to_string())),
+        "close" if rest.is_empty() => Ok(Action::Close),
+        "none" if rest.is_empty() => Ok(Action::None),
+        _ => Err(ParseError::at(line, "unknown action")),
     }
 }
 
@@ -277,7 +279,7 @@ pub fn render(p: &Panel) -> String {
 /// `Apply`, rows past what the layout can draw, an operand too wide to fit. A
 /// model can be told about a parse error. It cannot be told about a widget that
 /// was laid out and then clipped.
-pub fn parse(text: &str, origin: Origin) -> Result<Panel, ParseError> {
+pub fn parse(text: &str, origin: Origin<'_>) -> Result<Panel, ParseError> {
     let mut title: Option<String> = None;
     let mut widgets: Vec<Widget> = Vec::new();
     let mut fields = 0usize;
@@ -420,7 +422,7 @@ fn fixture_for(w: &Widget) -> &'static str {
         Widget::Note(_) => "note\tsome prose that the panel will wrap for itself\n",
         Widget::List { .. } => "item\trun app done 0\tBuy milk\nitem\trun app done 1\tCall\n",
         Widget::Field { .. } => "field\tnew\tapply app add\t\n",
-        Widget::Button { .. } => "button\trun app add\tAdd\n",
+        Widget::Button { .. } => "button\trun app todo add\tAdd\n",
         Widget::Choices { .. } => "choices\tSize\nchoice\trun app less\tless\nchoice\trun app more\tmore\n",
     }
 }
@@ -545,11 +547,54 @@ pub fn selftest() -> bool {
         _ => return false,
     }
 
-    // The gate. A stored panel cannot reach the shell's vocabulary, and this is
-    // the check that makes the sandbox real rather than decorative: an action is
-    // a command line, and it reaches `shell::execute`, which has no idea where
-    // it came from.
-    let stored = |t: &str| parse(t, Origin::Stored);
+    // Expanded rows and authored widgets go through the same owner check.
+    let stored = |t: &str| parse(t, Origin::Stored("todo"));
+    for line in [
+        "item\trun app other add\tAdd",
+        "button\trun app todo\tGo",
+        "field\tnew\tapply app other add\t",
+        "field\tnew\tapply app todo add extra\t",
+    ] {
+        let doc = alloc::format!("panel\t1\ntitle\tA\n{}\n", line);
+        if !matches!(stored(&doc), Err(e) if e.line == 3) {
+            return false;
+        }
+    }
+
+    // The same function receives field and row text as string values, including
+    // punctuation and an empty field. No source text is constructed.
+    let mut it = crate::aiksi::Interp::sandboxed("/app/todo");
+    if crate::aiksi::eval_line(&mut it, "fn echo(x) { return x }").is_err()
+        || it.invoke_user("len", &[crate::aiksi::Value::Str(String::new())]).is_ok()
+    {
+        return false;
+    }
+    for value in ["  a > b | c \" d \\  ", ""] {
+        let doc = alloc::format!("panel\t1\ntitle\tA\nfield\ttext\tapply app todo echo\t{}\n", value);
+        let Ok(mut panel) = stored(&doc) else { return false };
+        if render(&panel) != doc {
+            return false;
+        }
+        let super::ui::Step::Do(Action::Call(call)) = panel.key(b'\r') else {
+            return false;
+        };
+        if call.owner != "todo" || call.argument.as_deref() != Some(value)
+            || !matches!(
+                it.invoke_user(&call.function, call.argument.map(crate::aiksi::Value::Str).as_slice()),
+                Ok(crate::aiksi::Value::Str(got)) if got == value
+            )
+        {
+            return false;
+        }
+    }
+    let row = "panel\t1\ntitle\tA\nitem\trun app todo echo a | b > c\tRow\n";
+    let Ok(mut panel) = stored(row) else { return false };
+    if render(&panel) != row
+        || !matches!(panel.key(b'\r'), super::ui::Step::Do(Action::Call(call))
+            if call.owner == "todo" && call.function == "echo" && call.argument.as_deref() == Some("a | b > c"))
+    {
+        return false;
+    }
     if stored("panel\t1\ntitle\tA\nbutton\trun reboot\tGo\n").is_ok() {
         return false;
     }
@@ -563,7 +608,7 @@ pub fn selftest() -> bool {
         // `run`/`apply` carry the verb; a bare payload is not an action.
         return false;
     }
-    if stored("panel\t1\ntitle\tA\nbutton\trun app add\tAdd\n").is_err() {
+    if stored("panel\t1\ntitle\tA\nbutton\trun app todo add\tAdd\n").is_err() {
         return false;
     }
     if stored("panel\t1\ntitle\tA\nbutton\tbrowse app:todo\tGo\n").is_err() {

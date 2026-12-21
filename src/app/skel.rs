@@ -296,7 +296,7 @@ pub fn selftest() -> bool {
                 stripped.push('\n');
             }
         }
-        if !check::check_panel(&stripped).ok {
+        if !check::check_panel("demo", &stripped).ok {
             return false;
         }
         // Every skeleton has a row function, because a panel that calls

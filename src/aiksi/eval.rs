@@ -1439,15 +1439,8 @@ impl Interp {
     /// defeated by `../..`, which is the entire history of this kind of check.
     /// Call a function already defined in this interpreter, with values.
     ///
-    /// Everything else that calls into Aiksi from Rust builds a source string
-    /// and re-parses it -- `app::call_fn` quotes its argument into a literal
-    /// and hands the lot back to the lexer. That is fine for a button press
-    /// and wrong for anything on a hot path: a council core votes once per
-    /// routing decision, and re-lexing a program to pass it a string would
-    /// cost more than the vote.
-    ///
-    /// It also removes the quoting entirely, and quoting is where this class
-    /// of bridge usually breaks.
+    /// Passing values avoids re-parsing source on hot paths such as council
+    /// voting and keeps values from becoming code at an input boundary.
     pub fn invoke(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
         let Some(f) = self.funcs.get(name).cloned() else {
             return Err(format!("no function '{}'", name));
@@ -1783,13 +1776,26 @@ impl Interp {
         self.steps = self.steps.saturating_add(p.steps);
     }
 
-    pub fn run(&mut self, prog: &[Stmt]) -> Result<Value, String> {
+    /// Invoke a declared function with already evaluated arguments. Stored
+    /// panel calls must not fall through to a builtin or parse argument text.
+    pub(crate) fn invoke_user(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        self.reset_run();
+        let out = self.invoke(name, args);
+        self.screen = None;
+        out
+    }
+
+    fn reset_run(&mut self) {
         self.steps = 0;
         // A `return` typed at the prompt has nothing to return from. Cleared
         // here so it cannot sit armed and silently truncate the next block
         // that runs.
         self.returning = None;
         self.looping = 0;
+    }
+
+    pub fn run(&mut self, prog: &[Stmt]) -> Result<Value, String> {
+        self.reset_run();
         let mut out = Ok(Value::Nil);
         for s in prog {
             out = self.stmt(s);

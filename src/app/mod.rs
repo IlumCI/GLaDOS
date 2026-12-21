@@ -83,6 +83,41 @@ pub const RESERVED: &[&str] = &[
     "take", "drop",
 ];
 
+/// Stored routes name one namespace component, never a path or shell verb.
+pub(crate) fn valid_panel_owner(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+        && !name.chars().any(char::is_whitespace) && !RESERVED.contains(&name)
+}
+
+pub(crate) fn valid_function_name(name: &str) -> bool {
+    let mut chars = name.bytes();
+    chars.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A function call originating in a stored panel. No shell source is carried.
+#[derive(Clone, Hash)]
+pub struct PanelCall {
+    pub(crate) owner: String,
+    pub(crate) function: String,
+    pub(crate) argument: Option<String>,
+}
+
+impl PanelCall {
+    pub(crate) fn run(self) -> Result<String, String> {
+        call_panel_fn(&self.owner, &self.function, self.argument)
+    }
+}
+
+fn call_panel_fn(name: &str, function: &str, argument: Option<String>) -> Result<String, String> {
+    if !valid_panel_owner(name) || !valid_function_name(function) {
+        return Err("expected a function in the panel's application".to_string());
+    }
+    let mut it = load_program(name)?;
+    let arg = argument.map(aiksi::Value::Str);
+    it.invoke_user(function, arg.as_slice()).map(|v| v.render())
+}
+
 /// Carry applications written before the language had its name across.
 ///
 /// The extension changed with the rename, and an application is identified by
@@ -146,6 +181,11 @@ pub fn names() -> Vec<String> {
 /// which is why `code.ai&xi` must parse as a program and not as a sequence of
 /// independent lines.
 pub fn call(name: &str, expr: &str) -> Result<String, String> {
+    let mut it = load_program(name)?;
+    aiksi::eval_line(&mut it, expr).map(|v| v.render())
+}
+
+fn load_program(name: &str) -> Result<aiksi::Interp, String> {
     let Some(bytes) = sysbox::read_blob(&code_path(name)) else {
         return Err(alloc::format!("no application '{}'", name));
     };
@@ -177,8 +217,7 @@ pub fn call(name: &str, expr: &str) -> Result<String, String> {
     // needs more than that to build a list is a program that should say so.
     .with_step_budget(aiksi::eval::DRAW_BUDGET);
     aiksi::eval_line(&mut it, &src)?;
-    let v = aiksi::eval_line(&mut it, expr)?;
-    Ok(v.render())
+    Ok(it)
 }
 
 /// Build the call for one of an application's functions.
@@ -228,7 +267,7 @@ pub fn document(name: &str) -> Option<String> {
                 out.push_str(line);
                 out.push('\n');
             }
-            Some(func) => match call_fn(name, func.trim(), "") {
+            Some(func) => match call_panel_fn(name, func.trim(), None) {
                 Ok(rows) => {
                     out.push_str(&rows);
                     if !rows.ends_with('\n') && !rows.is_empty() {
@@ -250,8 +289,11 @@ pub fn document(name: &str) -> Option<String> {
 
 /// An application as a panel, ready to put in a window.
 pub fn panel(name: &str) -> Option<(String, Panel)> {
+    if !valid_panel_owner(name) {
+        return None;
+    }
     let doc = document(name)?;
-    match uidoc::parse(&doc, uidoc::Origin::Stored) {
+    match uidoc::parse(&doc, uidoc::Origin::Stored(name)) {
         Ok(p) => Some((alloc::format!("{}", name), p)),
         // A broken document still opens, showing what is wrong with it. An app
         // that refuses to appear cannot be debugged from inside the machine it

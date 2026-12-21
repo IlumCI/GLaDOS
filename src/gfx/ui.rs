@@ -69,16 +69,17 @@ const STATUS_COL: usize = 14;
 
 /// What activating a control does.
 ///
-/// A shell command line rather than a function pointer, because the set of
-/// things a panel can do is exactly the set of things that can be typed --
-/// which keeps the GUI from becoming a second, smaller system with its own
-/// capabilities.
+/// Builtin panels can submit shell commands. Stored panels use typed calls
+/// to their own application instead.
 #[derive(Clone, Hash)]
 pub enum Action {
     Run(String),
     /// Run this command with the panel's field text appended. `Apply("window")`
     /// on a panel whose field holds `4 128` runs `window 4 128`.
     Apply(String),
+    Call(crate::app::PanelCall),
+    /// Supply the panel's field as one string argument when activated.
+    ApplyCall(crate::app::PanelCall),
     /// Replace this window's panel with a browser rooted at a new path.
     ///
     /// Distinct from `Run` because navigating is not a command: it changes what
@@ -284,7 +285,7 @@ impl Panel {
             Some(Widget::Button { action, .. }) => match action {
                 Action::Close => Step::Close,
                 Action::Apply(prefix) => Step::Do(self.substituted(prefix)),
-                a => Step::Do(a.clone()),
+                a => self.action_step(a),
             },
             // Enter in a field submits it, through whatever template it
             // carries.
@@ -293,14 +294,25 @@ impl Panel {
                 Action::Browse(prefix) => {
                     Step::Do(Action::Browse(alloc::format!("{}{}", prefix, text)))
                 }
-                a => Step::Do(a.clone()),
+                a => self.action_step(a),
             },
             Some(Widget::List { items, sel }) | Some(Widget::Choices { options: items, sel, .. }) => match items.get(*sel) {
                 Some((_, Action::Close)) => Step::Close,
-                Some((_, a)) => Step::Do(a.clone()),
+                Some((_, a)) => self.action_step(a),
                 None => Step::Idle,
             },
             _ => Step::Idle,
+        }
+    }
+
+    fn action_step(&self, action: &Action) -> Step {
+        match action {
+            Action::ApplyCall(call) => {
+                let mut call = call.clone();
+                call.argument = Some(String::from(self.field_text().unwrap_or("")));
+                Step::Do(Action::Call(call))
+            }
+            a => Step::Do(a.clone()),
         }
     }
 
