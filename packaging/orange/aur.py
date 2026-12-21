@@ -29,12 +29,14 @@ How a build runs here, and why each part is the shape it is:
     orange aur list                  installed packages that came from the AUR
 """
 
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.parse
 import urllib.request
 
@@ -197,27 +199,26 @@ def ensure_builder():
 
 
 def fetch(rec):
-    """The package's build files, from the AUR snapshot, into a fresh directory."""
+    """Fetch the package base's snapshot as bytes."""
     base = rec["PackageBase"]
-    dest = os.path.join(CACHE, base)
-    if os.path.isdir(dest):
-        shutil.rmtree(dest)
-    tgz = os.path.join(CACHE, base + ".tar.gz")
     url = AUR + rec["URLPath"]
     try:
-        with urllib.request.urlopen(url, timeout=120) as r, open(tgz, "wb") as f:
-            shutil.copyfileobj(r, f)
+        with urllib.request.urlopen(url, timeout=120) as r:
+            return r.read()
     except Exception as e:
         die(f"could not download {base} ({e})")
-    with tarfile.open(tgz) as t:
+
+
+def unpack(base, snapshot, work):
+    """Extract the snapshot into a fresh work directory."""
+    with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:gz") as t:
         for m in t.getmembers():
             # A snapshot is one directory named for the package; anything that
             # would land outside it is refused rather than extracted.
             if m.name.startswith("/") or ".." in m.name.split("/") or not (m.name == base or m.name.startswith(base + "/")):
                 die(f"{base}'s snapshot holds a path outside itself: {m.name}")
-        t.extractall(CACHE)
-    os.remove(tgz)
-    return dest
+        t.extractall(work)
+    return os.path.join(work, base)
 
 
 def as_builder(cmd, cwd, quiet=False):
@@ -283,8 +284,7 @@ def import_keys(d, base):
         f"To build without that check: 'orange aur install --yes {base} -- --skippgpcheck'")
 
 
-def build(rec, extra):
-    d = fetch(rec)
+def build(rec, extra, d):
     if "--skippgpcheck" not in extra:
         import_keys(d, rec["PackageBase"])
     say(f"building {rec['PackageBase']} {rec['Version']} -- unreviewed AUR code, running as {BUILDER[0]}")
@@ -313,12 +313,18 @@ def install(targets, extra, review_ok):
     say("from the AUR (unreviewed): " + ", ".join(f"{r['Name']} {r['Version']}" for r in order))
     if repo:
         say("from the repositories first: " + ", ".join(repo))
+    snapshots = {}
     if not review_ok:
         if not sys.stdin.isatty():
-            die("nothing is built without a yes, and nothing here can ask -- read each PKGBUILD with "
-                "'orange aur show <pkg>', then 'orange aur install --yes <pkg>'")
+            die("nothing is built without a yes, and nothing here can ask -- use an interactive "
+                "'orange aur install <pkg>' to review the build, or pass --yes to skip review")
         for r in order:
-            show(r["Name"])
+            base = r["PackageBase"]
+            if base not in snapshots:
+                # Keep the reviewed bytes outside the work trees: split packages
+                # share a snapshot, and earlier builds can change files on disk.
+                snapshots[base] = fetch(r)
+                show_snapshot(r, snapshots[base])
         if input("orange: build and install these? [y/N] ").strip().lower() not in ("y", "yes"):
             die("nothing built", 0)
     ensure_builder()
@@ -331,23 +337,36 @@ def install(targets, extra, review_ok):
         if r.returncode != 0:
             die("the repository dependencies did not install")
     for rec in order:
-        files = build(rec, extra)
+        base = rec["PackageBase"]
+        if base not in snapshots:
+            snapshots[base] = fetch(rec)
+        work = tempfile.mkdtemp(prefix="build-", dir=CACHE)
+        os.chmod(work, 0o755)  # The builder must be able to enter it.
+        d = unpack(base, snapshots[base], work)
+        files = build(rec, extra, d)
         wanted = [f for f in files if os.path.basename(f).rsplit("-", 3)[0] == rec["Name"]] or files
         as_dep = rec["Name"] not in targets
         r = run(["pacman", "-U", "--noconfirm"] + (["--asdeps"] if as_dep else []) + wanted)
         if r.returncode != 0:
             die(f"{rec['Name']} built but did not install")
+        shutil.rmtree(work)
     say("installed: " + ", ".join(targets))
 
 
 def show(name):
     rec = info([name]).get(name) or die(f"{name} is not in the AUR")
-    d = fetch(rec)
-    print(f"---- {rec['PackageBase']} {rec['Version']}: PKGBUILD (unreviewed) ----")
-    print(open(os.path.join(d, "PKGBUILD")).read())
-    others = [f for f in sorted(os.listdir(d)) if f not in ("PKGBUILD", ".SRCINFO")]
-    if others:
-        print("---- also in it: " + ", ".join(others))
+    show_snapshot(rec, fetch(rec))
+
+
+def show_snapshot(rec, snapshot):
+    with tempfile.TemporaryDirectory(prefix="orange-aur-") as work:
+        d = unpack(rec["PackageBase"], snapshot, work)
+        print(f"---- {rec['PackageBase']} {rec['Version']}: PKGBUILD (unreviewed) ----")
+        with open(os.path.join(d, "PKGBUILD")) as f:
+            print(f.read())
+        others = [f for f in sorted(os.listdir(d)) if f not in ("PKGBUILD", ".SRCINFO")]
+        if others:
+            print("---- also in it: " + ", ".join(others))
 
 
 def foreign():
