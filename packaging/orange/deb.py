@@ -41,9 +41,11 @@ entry naming it.
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aur  # noqa: E402  (the builder, the shim, and makepkg as somebody else)
@@ -74,11 +76,19 @@ NAMES = {
 
 # ---- the archive ----------------------------------------------------------------
 
+def regular_file(path):
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        die(f"the package is missing {path}")
+    if not stat.S_ISREG(mode):
+        die(f"the package entry is not a regular file: {path}")
+    return path
+
+
 def unpack(deb, into):
     """A .deb is an ar archive of control.tar.* and data.tar.*; bsdtar reads
     ar and every compression Debian uses, and comes with pacman."""
-    if os.path.isdir(into):
-        shutil.rmtree(into)
     outer = os.path.join(into, "ar")
     os.makedirs(outer)
     if run(["bsdtar", "-xf", os.path.abspath(deb), "-C", outer]).returncode != 0:
@@ -91,15 +101,16 @@ def unpack(deb, into):
     if not ctl or not data:
         die(f"{deb} has no {'control' if not ctl else 'data'} archive")
     for name, sub in ((ctl, "control"), (data, "root")):
+        archive = regular_file(os.path.join(outer, name))
         d = os.path.join(into, sub)
         os.makedirs(d)
         # Members are checked before extraction: a data archive is paths a
         # stranger chose, and one climbing out of the tree is refused whole.
-        names = quiet(["bsdtar", "-tf", os.path.join(outer, name)]).stdout.split("\n")
+        names = quiet(["bsdtar", "-tf", archive]).stdout.split("\n")
         for n in names:
             if n.startswith("/") or ".." in n.split("/"):
                 die(f"{deb} holds a path outside itself: {n}")
-        if run(["bsdtar", "-xpf", os.path.join(outer, name), "-C", d]).returncode != 0:
+        if run(["bsdtar", "-xpf", archive, "-C", d]).returncode != 0:
             die(f"{deb}'s {sub} archive did not extract")
     shutil.rmtree(outer)
     return os.path.join(into, "control"), os.path.join(into, "root")
@@ -108,14 +119,15 @@ def unpack(deb, into):
 def control(ctl_dir):
     """The control file's fields, continuation lines joined."""
     fields, key = {}, None
-    for line in open(os.path.join(ctl_dir, "control"), encoding="utf-8", errors="replace"):
-        line = line.rstrip("\n")
-        if line[:1] in (" ", "\t") and key:
-            fields[key] += "\n" + line.strip()
-        elif ":" in line:
-            key, _, v = line.partition(":")
-            key = key.strip()
-            fields[key] = v.strip()
+    with open(regular_file(os.path.join(ctl_dir, "control")), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line[:1] in (" ", "\t") and key:
+                fields[key] += "\n" + line.strip()
+            elif ":" in line:
+                key, _, v = line.partition(":")
+                key = key.strip()
+                fields[key] = v.strip()
     return fields
 
 
@@ -336,9 +348,19 @@ def arch_name(debname):
 
 # ---- the plan, and the package ---------------------------------------------------
 
+def is_within_dir(base_dir, candidate):
+    base_real = os.path.realpath(base_dir)
+    cand_real = os.path.realpath(candidate)
+    try:
+        return os.path.commonpath([base_real, cand_real]) == base_real
+    except ValueError:
+        return False
+
+
 def plan(deb):
-    base = re.sub(r"[^A-Za-z0-9]+", "-", os.path.basename(deb))
-    work = os.path.join(CACHE, base)
+    # Keep extracted paths private until the privileged conversion is done.
+    os.makedirs(CACHE, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="deb-", dir=CACHE)
     ctl_dir, root = unpack(deb, work)
     c = control(ctl_dir)
     name = c.get("Package") or die(f"{deb} has no Package field")
@@ -391,7 +413,10 @@ def plan(deb):
             unmapped.append(" | ".join(group))
         elif got:
             deps.add(got)
-    scripts = [s for s in ("preinst", "postinst", "prerm", "postrm", "config", "triggers") if os.path.exists(os.path.join(ctl_dir, s))]
+    scripts = [
+        s for s in ("preinst", "postinst", "prerm", "postrm", "config", "triggers")
+        if is_within_dir(ctl_dir, os.path.join(ctl_dir, s)) and os.path.lexists(os.path.join(ctl_dir, s))
+    ]
     return dict(name=name, control=c, work=work, ctl=ctl_dir, root=root, deps=sorted(deps),
                 unmapped=unmapped, missing=missing, from_libs=from_libs, scripts=scripts)
 
@@ -405,37 +430,80 @@ def version(v):
     return (epoch if epoch.isdigit() else ""), pv or "0"
 
 
+def tree_dir(root, path, *, create=False):
+    """Walk one component at a time without traversing payload symlinks."""
+    for part in path.split("/"):
+        root = os.path.join(root, part)
+        try:
+            mode = os.lstat(root).st_mode
+        except FileNotFoundError:
+            if not create:
+                return None
+            os.mkdir(root)
+        else:
+            if not stat.S_ISDIR(mode):
+                if not create:
+                    return None
+                die(f"conversion needs a real directory: {root}")
+    return root
+
+
+def output_file(directory, name):
+    """Replace a regular entry without writing through links to its inode."""
+    path = os.path.join(directory, name)
+    if os.path.lexists(path):
+        os.unlink(regular_file(path))
+    return path
+
+
 def rearrange(root):
     """Debian's layout into Arch's: the merged directories under /usr."""
     for top, dst in (("bin", "usr/bin"), ("sbin", "usr/bin"), ("usr/sbin", "usr/bin"),
                      ("lib", "usr/lib"), ("lib64", "usr/lib")):
-        src = os.path.join(root, top)
-        if os.path.isdir(src) and not os.path.islink(src):
-            target = os.path.join(root, dst)
-            os.makedirs(target, exist_ok=True)
+        src = tree_dir(root, top)
+        if src is not None:
+            target = tree_dir(root, dst, create=True)
+            src_real = os.path.realpath(src)
+            target_real = os.path.realpath(target)
             for e in os.listdir(src):
-                if os.path.lexists(os.path.join(target, e)):
+                if (not e) or e in (".", "..") or ("/" in e) or ("\\" in e):
+                    die(f"the package has an invalid path entry: {top}/{e}")
+                src_entry = os.path.join(src, e)
+                dest = os.path.join(target, e)
+                src_entry_real = os.path.realpath(src_entry)
+                dest_real = os.path.realpath(dest)
+                if os.path.commonpath([src_real, src_entry_real]) != src_real:
+                    die(f"the package path escapes {top}: {top}/{e}")
+                if os.path.commonpath([target_real, dest_real]) != target_real:
+                    die(f"the package path escapes {dst}: {dst}/{e}")
+                if os.path.lexists(dest):
                     die(f"the package has both {top}/{e} and {dst}/{e}, which are one path here")
-                shutil.move(os.path.join(src, e), target)
+                os.rename(src_entry, dest)
             os.rmdir(src)
-    multi = os.path.join(root, MULTIARCH)
-    return os.path.isdir(multi) and any(f.endswith(".so") or ".so." in f for f in os.listdir(multi))
+    multi = tree_dir(root, MULTIARCH)
+    return multi is not None and any(f.endswith(".so") or ".so." in f for f in os.listdir(multi))
 
 
 def package(p):
     c = p["control"]
     epoch, pkgver = version(c.get("Version", "0"))
     name = re.sub(r"[^a-z0-9@._+-]", "-", p["name"].lower())
+    if name in (".", ".."):
+        die(f"invalid package name: {name}")
     multi = rearrange(p["root"])
     if multi:
-        conf = os.path.join(p["root"], "etc/ld.so.conf.d")
-        os.makedirs(conf, exist_ok=True)
-        with open(os.path.join(conf, f"deb-{name}.conf"), "w") as f:
+        conf = tree_dir(p["root"], "etc/ld.so.conf.d", create=True)
+        with open(output_file(conf, f"deb-{name}.conf"), "x") as f:
             f.write(f"/{MULTIARCH}\n")
-    keep = os.path.join(p["root"], MARK.lstrip("/"), name)
-    os.makedirs(keep, exist_ok=True)
+    keep = tree_dir(p["root"], f"{MARK.lstrip('/')}/{name}", create=True)
     for s in ["control"] + p["scripts"]:
-        shutil.copy(os.path.join(p["ctl"], s), keep)
+        candidate = os.path.join(p["ctl"], s)
+        ctl_real = os.path.realpath(p["ctl"])
+        src_real = os.path.realpath(candidate)
+        if os.path.commonpath([ctl_real, src_real]) != ctl_real:
+            die(f"refusing path outside control directory: {s}")
+        src = regular_file(src_real)
+        shutil.copy(src, output_file(keep, s))
     desc = (c.get("Description", "").split("\n")[0] or name).replace("'", "")
     home = c.get("Homepage", "").replace("'", "")
     build = os.path.join(p["work"], "build")
@@ -453,16 +521,15 @@ def package(p):
         # second-guess them.
         f.write("options=('!strip' '!debug' '!zipman' 'emptydirs' '!lto')\n")
         f.write(f"package() {{\n  cp -a '{p['root']}/.' \"$pkgdir/\"\n}}\n")
-    os.chmod(p["work"], 0o755)
     for d, dirs, files in os.walk(p["work"]):
-        for x in dirs:
-            os.chmod(os.path.join(d, x), os.stat(os.path.join(d, x)).st_mode | 0o755)
-        for x in files:
-            fp = os.path.join(d, x)
-            if not os.path.islink(fp):
-                os.chmod(fp, os.stat(fp).st_mode | 0o444)
+        for x in dirs + files:
+            path = os.path.join(d, x)
+            mode = os.lstat(path).st_mode
+            if not stat.S_ISLNK(mode):
+                os.chmod(path, mode | (0o755 if stat.S_ISDIR(mode) else 0o444))
     os.chmod(build, 0o777)
     aur.ensure_builder()
+    os.chmod(p["work"], 0o755)
     r = aur.as_builder(["makepkg", "--nodeps", "--noconfirm", "--force", "--nocheck"], build)
     if r.returncode != 0:
         die(f"{name} did not package (makepkg exited {r.returncode}); the converted tree is in {p['work']}")
