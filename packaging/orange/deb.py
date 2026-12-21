@@ -442,7 +442,7 @@ def package(p):
     os.makedirs(build, exist_ok=True)
     q = lambda xs: " ".join("'" + x.replace("'", "") + "'" for x in xs)
     with open(os.path.join(build, "PKGBUILD"), "w") as f:
-        f.write(f"# Converted by orange from {c.get('Package')} {c.get('Version')} (a .deb).\n")
+        f.write("# Converted by orange from a .deb.\n")
         f.write(f"pkgname={name}\npkgver={pkgver}\npkgrel=1\n")
         if epoch:
             f.write(f"epoch={epoch}\n")
