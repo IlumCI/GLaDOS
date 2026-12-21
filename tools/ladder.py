@@ -316,8 +316,10 @@ def admit(r, root, rungs=None):
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import godel
     t = r["target"]
-    if t.startswith("/") or ".." in t.split("/") or "\\" in t:
-        raise Bad("the target %r reaches outside the tree" % t)
+    try:
+        godel.check_path(t)
+    except ValueError as e:
+        raise Bad(str(e)) from e
     masks = godel.KINDS[r["kind"]].masks
     if not any(t.startswith(pre) for pre in masks):
         raise Bad("the target %r is outside the %s kind's masks %s"
@@ -325,6 +327,9 @@ def admit(r, root, rungs=None):
     if any(t.startswith(pre) for pre in godel.EVALUATOR):
         raise Bad("the target %r is evaluator machinery, which the loop may "
                   "not aim at" % t)
+
+    if any(t.startswith(pre) for pre in godel.PROTECTED):
+        raise Bad("the target %r is protected (human-only or generated)" % t)
 
     # **And it must be somewhere a verdict can be reached.** `src/gfx/` and
     # `src/port/` are unjudgeable: screenshots are captured and never
@@ -1210,6 +1215,12 @@ def selftest():
         refuses(lambda: admit(parse_rung(_rung(g, target="src/gfx/video.rs")), tmp),
                 "unjudgeable surface",
                 "and an unjudgeable surface is refused before a night is spent")
+        refuses(lambda: admit(parse_rung(_rung(g, target="src//gfx/video.rs")), tmp),
+                "not canonical",
+                "an alias for an unjudgeable target is refused")
+        refuses(lambda: admit(parse_rung(_rung(g, target="src/update/mod.rs")), tmp),
+                "protected",
+                "a milestone cannot name a human-only target")
         refuses(lambda: admit(parse_rung(_rung(g, target="../escape.rs")), tmp),
                 "outside the tree",
                 "and one reaching out of the tree is refused")
