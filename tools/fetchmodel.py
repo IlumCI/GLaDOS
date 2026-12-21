@@ -42,6 +42,13 @@ class Refused(Exception):
     """Something that is not what the manifest said it would be."""
 
 
+def artifact_name(name):
+    """Manifest names are single filename components, never paths."""
+    if name in ("", ".", "..") or any(c in name for c in "/\\:\0"):
+        raise Refused(f"not a plain artifact filename: {name!r}")
+    return name
+
+
 def parse(text):
     """(url, [(name, size, sha256)]) out of a manifest."""
     url, rows, _ = parse_all(text)
@@ -69,7 +76,7 @@ def parse_all(text):
             parts = s[len("# derives "):].split()
             if len(parts) != 3:
                 raise Refused(f"not a derives row: {s!r}")
-            derived.append((parts[2], int(parts[1]), parts[0]))
+            derived.append((artifact_name(parts[2]), int(parts[1]), parts[0]))
             continue
         if s.startswith("# from "):
             candidate = s[len("# from "):].strip()
@@ -96,7 +103,7 @@ def parse_all(text):
             raise Refused(f"{digest!r} is not a sha256")
         if not size.isdigit():
             raise Refused(f"{size!r} is not a size")
-        rows.append((name, int(size), digest))
+        rows.append((artifact_name(name), int(size), digest))
     if url is None:
         raise Refused("the manifest has no `# from <url>` line")
     if len(rows) != 1:
@@ -133,7 +140,7 @@ def fetch(manifest, out_dir, force=False, backoff=1.0):
 
     # An existing file that already verifies is the cache hit, and it is
     # re-checked rather than trusted: a restored cache is a transfer too.
-    if os.path.exists(dest) and not force:
+    if not force and not os.path.islink(dest) and os.path.isfile(dest):
         try:
             check(dest, size, want)
             print(f"  {name} is already here and verifies")
@@ -141,13 +148,24 @@ def fetch(manifest, out_dir, force=False, backoff=1.0):
         except Refused as e:
             print(f"  refetching: {e}")
 
+    # Keep partial bytes in a private directory on the destination filesystem.
+    # Replace the destination entry itself, without writing through a link.
+    with tempfile.TemporaryDirectory(prefix=".fetchmodel-", dir=out_dir) as staging:
+        tmp = os.path.join(staging, "download.part")
+        download(url, name, size, tmp, backoff)
+        check(tmp, size, want)
+        os.replace(tmp, dest)
+    print(f"  {name} verifies")
+    return dest
+
+
+def download(url, name, size, tmp, backoff):
     import time
     import urllib.error
     import urllib.request
 
     print(f"  fetching {name} ({size / 1e6:.1f} MB)")
     req = urllib.request.Request(url, headers={"User-Agent": "glados-loop"})
-    tmp = dest + ".part"
 
     # **Retried, because the first real run died of a 504.** A release CDN
     # timing out is not a fact about the pin and not a reason to spend the
@@ -183,12 +201,6 @@ def fetch(manifest, out_dir, force=False, backoff=1.0):
             last = str(e)
     else:
         raise Refused(f"{url} could not be fetched after 4 tries: {last}")
-    # Verified before it takes the real name, so a failed fetch never leaves
-    # something behind that the next run mistakes for a cache hit.
-    check(tmp, size, want)
-    os.replace(tmp, dest)
-    print(f"  {name} verifies")
-    return dest
 
 
 # ----------------------------------------------------------------- selftest
@@ -244,6 +256,12 @@ def selftest():
                 "exactly one file", "a manifest naming two files is refused")
         refuses(lambda: parse("# from x://y\nnot-a-digest 1 n\n"),
                 "is not a sha256", "a row whose digest is not one is refused")
+        for name in ("../outside.bin", "/outside.bin", "nested/file.bin",
+                     r"nested\file.bin", "C:outside.bin", ".", ".."):
+            refuses(lambda: parse(man.replace("thing.bin", name)),
+                    "plain artifact filename", f"an unsafe name is refused: {name!r}")
+        refuses(lambda: parse_all(man + f"# derives {d} 1 ../outside.bin\n"),
+                "plain artifact filename", "a derived artifact also needs a plain name")
 
         # Prose that begins like a directive is prose. This manifest's own
         # header wrapped "a build / from source is three to six minutes" onto
@@ -255,11 +273,6 @@ def selftest():
         u, r = parse(prose)
         claim(u == "file:///dev/null" and len(r) == 1,
               "a wrapped sentence beginning `# from ` is not a second source")
-
-        # And the half that matters for a cache: a part-file left by a failed
-        # fetch must not be mistaken for the real thing next time.
-        claim(not os.path.exists(os.path.join(tmp, "thing.bin.part")),
-              "a verified fetch leaves no .part behind")
 
         # A transport that will not answer is a refusal with a reason, not a
         # stack. The first run on a runner died of a 504 and printed twenty
@@ -285,7 +298,36 @@ def selftest():
         with open(os.path.join(tmp, "thing.bin"), "wb") as f:
             f.write(body)
 
-        refuses(lambda: fetch(gone, os.path.join(tmp, "dest"), backoff=0),
+        from pathlib import Path
+
+        out = Path(tmp, "dest")
+        out.mkdir()
+        dest = out / "thing.bin"
+        outside = Path(tmp, "outside.bin")
+        outside.write_bytes(b"leave this file alone")
+        legacy_part = out / "thing.bin.part"
+        if os.name == "posix":
+            dest.symlink_to(p)
+            legacy_part.symlink_to(outside)
+        local = Path(tmp, "local.txt")
+        local.write_text(man.replace("file:///dev/null", Path(p).as_uri()),
+                         encoding="utf-8")
+        claim(fetch(local, out) == str(dest) and not dest.is_symlink()
+              and dest.read_bytes() == body,
+              "a verified fetch publishes a regular file")
+        if os.name == "posix":
+            claim(legacy_part.is_symlink() and outside.read_bytes() == b"leave this file alone",
+                  "the old partial path and its target are untouched")
+
+        claim(fetch(gone, out, backoff=0) == str(dest),
+              "a verified regular file is reused without a download")
+        Path(p).write_bytes(body[::-1])
+        refuses(lambda: fetch(local, out, force=True), "hashes to",
+                "an invalid download is refused before publication")
+        claim(dest.read_bytes() == body and not list(out.glob(".fetchmodel-*")),
+              "a failed verification preserves the previous file and cleans up staging")
+
+        refuses(lambda: fetch(gone, out, force=True, backoff=0),
                 "could not be fetched after 4 tries",
                 "an unreachable source is refused by name, not by traceback")
 
