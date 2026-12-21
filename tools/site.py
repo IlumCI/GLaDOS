@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -989,6 +990,11 @@ def check(releases, fetch=False):
                     bad.append("%s -> %s  (%s)" % (href, why, rl))
                     continue
                 if fetch:
+                    parsed = urllib.parse.urlparse(href)
+                    host = parsed.netloc.lower()
+                    if parsed.scheme != "https" or host not in ("github.com", "www.github.com"):
+                        bad.append("%s -> disallowed external host  (%s)" % (href, rl))
+                        continue
                     try:
                         req = urllib.request.Request(
                             href, headers={"Range": "bytes=0-0",
