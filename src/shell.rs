@@ -11356,10 +11356,9 @@ fn maker_cmd(rest: &str) {
                 kprintln!("  no project called '{}' -- 'maker list'", tail);
                 return;
             };
-            // The editor works on the kernel's namespace; with a root image
-            // mounted a guest path lives under the guest's own layer.
+            // The editor works on the kernel namespace, so use the guest's backing path.
             let guest = alloc::format!("{}/{}", maker::project_dir(tail), t.file());
-            let ns = if crate::linux::disk::root_mounted() { alloc::format!("{}{}", crate::linux::ns::UPPER, guest) } else { guest };
+            let ns = crate::linux::ns::backing(&guest);
             // Queued as the command a person would type, so the editor opens
             // the way it always does.
             crate::gfx::desk::queue_command(&alloc::format!("edit {}", ns));

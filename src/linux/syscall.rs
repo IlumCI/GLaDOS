@@ -11720,6 +11720,28 @@ pub fn checks() -> Vec<(&'static str, bool)> {
             "and stepping back past the root stays at the root",
             sys_statat(fd, rel_p, sbuf, 0) == 0,
         ));
+        let shared_fd = sys_openat(fd, abs_p, 0, 0);
+        out.push((
+            "the guest can still read bytes from a shared file",
+            (shared_fd as i64) > 2 && sys_read(shared_fd, sbuf, 1) == 1 && buf[256] == b'x',
+        ));
+
+        if !super::disk::root_mounted() {
+            let private = "/.diag-linux-private";
+            if crate::sysbox::blob_len(private).is_none() && !crate::sysbox::is_dir(private) {
+                let seeded = crate::sysbox::write_blob(private, alloc::vec![b'p']);
+                put(64, private, &mut buf);
+                out.push((
+                    "no root image: guest open and stat cannot see a kernel-only file",
+                    seeded
+                        && sys_openat(fd, abs_p, 0, 0) == ENOENT
+                        && sys_statat(fd, abs_p, sbuf, 0) == ENOENT,
+                ));
+                if seeded {
+                    let _ = crate::sysbox::detach(private);
+                }
+            }
+        }
         teardown();
     }
     let _ = crate::sysbox::detach("/tmp/dfd");

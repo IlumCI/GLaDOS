@@ -30,9 +30,8 @@ use alloc::vec::Vec;
 ///
 /// Not `/bin`: `sysbox::tree` is not a filesystem and the top level is the
 /// machine's own vocabulary (`/ai`, `/lib`, `/tmp`), so a Linux-only directory
-/// says which world it belongs to. `/lib` and `/lib64` already hold the
-/// interpreters for the same reason -- a binary's own header names those paths
-/// and nothing here chose them.
+/// says which world it belongs to. Interpreters live in the guest namespace
+/// at the paths named by the binary's header.
 pub const DIR: &str = "/linux/bin";
 
 /// Where a program's declared argument set lives, one per line.

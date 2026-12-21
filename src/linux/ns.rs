@@ -1,18 +1,9 @@
-//! The namespace as a guest sees it: a writable layer over the root image.
+//! The namespace as a guest sees it, with or without a root image.
 //!
-//! **With no root image mounted, this is the identity**, and a guest path is a
-//! namespace path exactly as it always was -- so every fixture, `diag linux`
-//! and a session started the old way mean what they meant.
-//!
-//! **With one mounted, the guest's writes go to a subtree of their own**,
-//! `/linux/root`, and never to the kernel's namespace at the same path. That
-//! is not tidiness. The kernel keeps its own `/etc` (the operator's grants
-//! among it), `/ai` and `/linux/bin` -- the last being the set of programs the
-//! model may invoke -- and a guest free to write `/etc` or `/linux/bin` would
-//! be editing the machine's permissions and the model's action vocabulary
-//! from ring 3. `/tmp` and `/run` are shared, as they are meant to be: `/tmp`
-//! is how files cross between the shell and a guest, and `/run` is where the
-//! display server's socket lives.
+//! Guest files live under `/linux/root`. The kernel keeps its own `/etc`,
+//! `/ai` and `/linux/bin`, which must stay outside the guest's view even
+//! when there is no image. Only `/tmp` (file exchange) and `/run` (runtime
+//! sockets) share backing paths with the kernel.
 //!
 //! Reads look here first and fall through to the image (`disk::under` makes
 //! that decision); writes land here, copying a file up from the image first
@@ -28,7 +19,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Where a guest's own files live when a root image is mounted.
+/// Where a guest's own files live.
 pub const UPPER: &str = "/linux/root";
 /// Whiteouts: a path here hides the image's file at the same guest path.
 pub const GONE: &str = "/linux/gone";
@@ -127,18 +118,26 @@ fn under(path: &str, prefix: &str) -> bool {
     path == prefix || path.strip_prefix(prefix).is_some_and(|r| r.starts_with('/'))
 }
 
-/// Whether the guests' root is an image, which is what turns layering on.
+/// Whether the guest has an image under its own files.
 pub fn layered() -> bool {
     super::disk::root_mounted()
 }
 
-/// The namespace path that backs a guest path.
+/// The namespace path that backs a guest path. Normalize before checking
+/// shares or adding the prefix: the store interprets dot components too,
+/// and must never resolve them outside the selected backing tree.
 pub fn backing(guest: &str) -> String {
-    if !layered() || SHARED.iter().any(|s| under(guest, s)) {
-        return String::from(guest);
-    }
     if guest == "/" {
-        String::from(UPPER)
+        return String::from(UPPER);
+    }
+    if !guest.strip_prefix('/').is_some_and(|p| {
+        p.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    }) {
+        // Anchor even relative inputs at the guest root, never the shell cwd.
+        return backing(&sysbox::resolve_path(&format!("/{}", guest)));
+    }
+    if SHARED.iter().any(|s| under(guest, s)) {
+        String::from(guest)
     } else {
         format!("{}{}", UPPER, guest)
     }
@@ -173,7 +172,8 @@ pub fn blob_len(guest: &str) -> Option<usize> {
 }
 
 pub fn is_dir(guest: &str) -> bool {
-    sysbox::is_dir(&backing(guest))
+    let path = backing(guest);
+    path == UPPER || sysbox::is_dir(&path)
 }
 
 pub fn read_blob(guest: &str) -> Option<Vec<u8>> {
@@ -181,7 +181,18 @@ pub fn read_blob(guest: &str) -> Option<Vec<u8>> {
 }
 
 pub fn listing(guest: &str) -> Vec<(String, bool, usize)> {
-    sysbox::listing(&backing(guest))
+    let path = backing(guest);
+    let mut entries = sysbox::listing(&path);
+    if path == UPPER {
+        entries.retain(|(name, _, _)| !SHARED.iter().any(|s| &s[1..] == name));
+        for shared in SHARED {
+            if sysbox::is_dir(shared) {
+                entries.push((String::from(&shared[1..]), true, 0));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    entries
 }
 
 pub fn write_blob(guest: &str, data: Vec<u8>) -> bool {
@@ -257,7 +268,8 @@ pub fn copy_up(guest: &str) -> bool {
 /// What `diag linux` can check of the mapping itself.
 pub fn checks() -> Vec<(&'static str, bool)> {
     let mut out = Vec::new();
-    out.push(("with no root image a guest path is its own namespace path", layered() || backing("/etc/x") == "/etc/x"));
+    out.push(("guest configuration is separate from kernel configuration", backing("/etc/x") == "/linux/root/etc/x"));
+    out.push(("backing stays isolated after path normalization", backing("//tmp/../etc/x") == "/linux/root/etc/x"));
     out.push(("the shared trees are never layered", backing("/tmp/a") == "/tmp/a" && backing("/run/glados/x") == "/run/glados/x"));
     out.push(("a name that only begins like a shared tree is not one", !under("/tmpx", "/tmp") && under("/tmp", "/tmp")));
     out.push(("without a layer only /tmp is writable", layered() || (writable("/tmp/a") && !writable("/etc/a"))));

@@ -304,7 +304,7 @@ fn launch_linux(a: &App) -> Result<u32, String> {
     }
     for (from, to) in &a.copies {
         let bytes = crate::linux::disk::program_bytes(from).ok_or_else(|| alloc::format!("{} is not there", from))?;
-        if !crate::sysbox::write_blob(to, bytes) {
+        if !crate::linux::ns::write_blob(to, bytes) {
             return Err(alloc::format!("could not put {} at {}", from, to));
         }
     }
