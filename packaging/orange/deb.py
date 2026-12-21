@@ -44,6 +44,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from contextlib import ExitStack
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aur  # noqa: E402  (the builder, the shim, and makepkg as somebody else)
@@ -422,16 +423,38 @@ def rearrange(root):
     return os.path.isdir(multi) and any(f.endswith(".so") or ".so." in f for f in os.listdir(multi))
 
 
+def write_loader_conf(root, name):
+    filename = f"deb-{name}.conf"
+    dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with ExitStack() as stack:
+            fd = os.open(root, dirs)
+            stack.callback(os.close, fd)
+            # Resolve one component at a time: O_NOFOLLOW only checks the
+            # final component of each open.
+            for part in ("etc", "ld.so.conf.d"):
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                fd = os.open(part, dirs, dir_fd=fd)
+                stack.callback(os.close, fd)
+            # Never write through a package entry, including a hard link.
+            def opener(path, flags):
+                return os.open(path, flags | os.O_NOFOLLOW, 0o666, dir_fd=fd)
+
+            with open(filename, "x", opener=opener) as f:
+                f.write(f"/{MULTIARCH}\n")
+    except OSError as e:
+        die(f"{name}: cannot create /etc/ld.so.conf.d/{filename} in the package: {e.strerror}")
+
+
 def package(p):
     c = p["control"]
     epoch, pkgver = version(c.get("Version", "0"))
     name = re.sub(r"[^a-z0-9@._+-]", "-", p["name"].lower())
-    multi = rearrange(p["root"])
-    if multi:
-        conf = os.path.join(p["root"], "etc/ld.so.conf.d")
-        os.makedirs(conf, exist_ok=True)
-        with open(os.path.join(conf, f"deb-{name}.conf"), "w") as f:
-            f.write(f"/{MULTIARCH}\n")
+    if rearrange(p["root"]):
+        write_loader_conf(p["root"], name)
     keep = os.path.join(p["root"], MARK.lstrip("/"), name)
     os.makedirs(keep, exist_ok=True)
     for s in ["control"] + p["scripts"]:
