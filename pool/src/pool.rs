@@ -1240,6 +1240,11 @@ impl Pool {
 
     pub fn ledger_json(&self, epoch: u64, generated_at: u64) -> String {
         let rows = self.ledger();
+        let json_string = |value: &str| {
+            let mut quoted = String::new();
+            crate::json::write_str(&mut quoted, value);
+            quoted
+        };
 
         let mut canon = String::new();
         for (w, c, t) in &rows {
@@ -1285,10 +1290,10 @@ impl Pool {
         s.push_str("  \"coins\": [\n");
         for (i, c) in self.coins.iter().enumerate() {
             s.push_str(&format!(
-                "    {{\"slot\": {i}, \"label\": \"{}\", \"algo\": \"{}\", \"source\": \"{}\"}}{}\n",
-                c.label,
-                c.algo.detail(),
-                c.source.name(),
+                "    {{\"slot\": {i}, \"label\": {}, \"algo\": {}, \"source\": {}}}{}\n",
+                json_string(&c.label),
+                json_string(&c.algo.detail()),
+                json_string(c.source.name()),
                 if i + 1 == self.coins.len() { "" } else { "," }
             ));
         }
@@ -1302,13 +1307,14 @@ impl Pool {
         for (i, c) in coins_sorted.iter().enumerate() {
             let Some(w) = self.windows.get(*c) else { continue };
             s.push_str(&format!(
-                "    {{\"coin\": \"{c}\", \"total\": {}, \"shares\": [\n",
+                "    {{\"coin\": {}, \"total\": {}, \"shares\": [\n",
+                json_string(c),
                 w.total()
             ));
             for (j, sh) in w.shares.iter().enumerate() {
                 s.push_str(&format!(
-                    "      {{\"worker\": \"{}\", \"work\": {}}}{}\n",
-                    sh.worker,
+                    "      {{\"worker\": {}, \"work\": {}}}{}\n",
+                    json_string(&sh.worker),
                     sh.work,
                     if j + 1 == w.shares.len() { "" } else { "," }
                 ));
@@ -1317,7 +1323,8 @@ impl Pool {
             let by = w.shares_by_worker();
             for (j, (name, work)) in by.iter().enumerate() {
                 s.push_str(&format!(
-                    "      {{\"worker\": \"{name}\", \"work\": {work}, \"share\": {:.9}}}{}\n",
+                    "      {{\"worker\": {}, \"work\": {work}, \"share\": {:.9}}}{}\n",
+                    json_string(name),
                     *work as f64 / w.total().max(1) as f64,
                     if j + 1 == by.len() { "" } else { "," }
                 ));
@@ -1330,7 +1337,9 @@ impl Pool {
         s.push_str("  ],\n  \"shares\": [\n");
         for (i, (w, c, t)) in rows.iter().enumerate() {
             s.push_str(&format!(
-                "    {{\"worker\": \"{w}\", \"coin\": \"{c}\", \"work\": {}, \"accepted\": {}, \"stale\": {}, \"bad\": {}, \"duplicate\": {}}}{}\n",
+                "    {{\"worker\": {}, \"coin\": {}, \"work\": {}, \"accepted\": {}, \"stale\": {}, \"bad\": {}, \"duplicate\": {}}}{}\n",
+                json_string(w),
+                json_string(c),
                 t.work,
                 t.accepted,
                 t.stale,
@@ -2251,6 +2260,37 @@ mod tests {
         let rows = fresh.load_ledger(&doc).expect("a ledger we just wrote was refused");
         assert!(rows > 0);
         assert_eq!(fresh.ledger(), p.ledger(), "the record changed on the way back");
+    }
+
+    #[test]
+    fn ledger_keeps_special_characters_inside_strings() {
+        let mut p = a_pool();
+        let worker = "miner.rig \"A\"\\B\t\n\u{1}雪";
+        let coin = "test \"coin\"\\label";
+        p.coins[0].label = String::from(coin);
+        p.tally(worker, coin).work = 42;
+        p.windows
+            .entry(String::from(coin))
+            .or_default()
+            .push(worker, 42, u64::MAX);
+
+        let text = p.ledger_json(1, 0);
+        let doc = crate::json::Json::parse(&text).expect("ledger should be JSON");
+        let metadata = doc.get("coins").unwrap().idx(0).unwrap();
+        assert_eq!(metadata.get("label").unwrap().as_str(), Some(coin));
+        let window = doc.get("windows").unwrap().idx(0).unwrap();
+        assert_eq!(window.get("coin").unwrap().as_str(), Some(coin));
+        for rows in [doc.get("shares"), window.get("shares"), window.get("payout")] {
+            let rows = rows.unwrap();
+            let row = rows.idx(0).unwrap();
+            assert_eq!(row.get("worker").unwrap().as_str(), Some(worker));
+            assert_eq!(row.get("work").unwrap().as_i64(), Some(42));
+            assert!(rows.idx(1).is_none());
+        }
+
+        let mut restored = a_pool();
+        assert_eq!(restored.load_ledger(&text).unwrap(), 1);
+        assert_eq!(restored.ledger(), p.ledger());
     }
 
     /// A damaged ledger is refused whole rather than loaded in part.
