@@ -401,11 +401,22 @@ class World {
       case "eth_blockNumber": return { result: "0x" + this.block.toString(16) };
       case "eth_gasPrice": return { result: "0x" + this.baseFee.toString(16) };
       case "eth_getBalance": return { result: "0x" + (this.eth.get(params[0].toLowerCase()) || 0n).toString(16) };
-      case "eth_getTransactionCount": return { result: "0x" + (this.nonce.get(params[0].toLowerCase()) || 0).toString(16) };
+      case "eth_getTransactionCount": {
+        const [address, block] = params;
+        const count = block === "latest" ? this.nonce.get(address.toLowerCase()) || 0
+          : [...this.receipts.values()].filter((r) => r.tx.from === address.toLowerCase() && r.block <= Number(block)).length;
+        return { result: "0x" + count.toString(16) };
+      }
+      case "eth_getBlockByNumber": {
+        const height = Number(params[0]);
+        return { result: { hash: `block-${height}`, transactions: [...this.receipts.values()]
+          .filter((r) => r.block === height).map((r) => r.tx) } };
+      }
       case "eth_getTransactionReceipt": {
         const rc = this.receipts.get(params[0]);
         if (!rc || rc.block > this.block - (this.f.receiptLag || 0)) return { result: null };
-        return { result: { status: rc.status ? "0x1" : "0x0", blockNumber: "0x" + rc.block.toString(16) } };
+        return { result: { status: rc.status ? "0x1" : "0x0", blockNumber: "0x" + rc.block.toString(16),
+          blockHash: `block-${rc.block}`, transactionHash: params[0], logs: rc.logs || [] } };
       }
       case "eth_getCode": return { result: this.code.get(params[0].toLowerCase()) || "0x" };
       case "eth_call": {
@@ -474,7 +485,8 @@ class World {
         if (this.f.stealNonce && this.r.chance(this.f.stealNonce) && tx.nonce === n) {
           // Somebody with the key gets there first.
           this.nonce.set(me, n + 1);
-          this.receipts.set("0xevil" + n, { status: true, block: this.block });
+          this.receipts.set("0xevil" + n, { status: true, block: this.block,
+            tx: { from: me, nonce: "0x" + n.toString(16), hash: "0xevil" + n } });
           this.stolen = (this.stolen || 0) + 1;
         }
         if (tx.nonce < (this.nonce.get(me) || 0)) return err("nonce too low");
@@ -556,7 +568,8 @@ class World {
       if ((this.eth.get(me) || 0n) < 0n) this.violations.push("the hot wallet went negative");
       if (r.ok && tx.to && tx.value > 0n) this.valueTo.set(tx.to, (this.valueTo.get(tx.to) || 0n) + tx.value);
       this.nonce.set(me, n + 1);
-      this.receipts.set(tx.hash, { status: r.ok, block: this.block });
+      this.receipts.set(tx.hash, { status: r.ok, block: this.block,
+        tx: { from: me, nonce: "0x" + n.toString(16), hash: tx.hash } });
       if (r.ok && r.recipients) this.payouts.push({ hash: tx.hash, recipients: r.recipients, each: r.each, gas: r.gas });
       this.mempool.delete(n);
     }
@@ -814,6 +827,54 @@ if (process.env.STORM) {
   console.log(res.logs.filter((l) => !/holding|waiting on|exchange cn\d+ is/.test(l)).slice(0, Number(process.env.LINES || 400)).join("\n"));
   console.log([...new Set(res.w.violations)].slice(0, 5).join("\n"));
   process.exit(0);
+}
+
+// Exercise both on-disk forms of an unresolved nonce. The canonical payout
+// has a working record, but none of the hashes in the six-entry cache match.
+for (const pending of [true, false]) {
+  const w = new World(1, {});
+  const storage = new Storage(w);
+  const pool = { env: { TREASURY: "live" }, ctx: { storage }, log() {}, treasury: async () => w.keys };
+  const t = new Treasury(pool, { now: () => w.now });
+  t.keyChecked = true;
+  let pruned = false;
+  t.rpc = async (method, params) => {
+    if (pruned && method === "eth_getTransactionCount" && params[1] !== "latest") throw new Error("historical state unavailable");
+    const { error, result } = w.rpcOne(method, params);
+    if (error) throw new Error(error.message);
+    return result;
+  };
+  const hash = "older-payout";
+  const addr = w.miners[0].addr;
+  const key = `treasury.attempt.${hash}`;
+  const cache = Array.from({ length: 6 }, (_, i) => ({ hash: `replacement-${i}`, kind: "pay" }));
+  const old = { nonce: 0, goneAt: w.now - t.cfg.nonceGraceMs - 1, goneBlock: w.block };
+  const state = { ...(pending
+    ? { pending: { ...old, chain: "evm", kind: "pay", hash: "pending", at: w.now, prior: cache } }
+    : { evmPrior: { ...old, txs: cache } }), contract: PAIR, epochs: 0 };
+  w.receipts.set(hash, { status: true, block: w.block, tx: { from: w.keys.evm, nonce: "0x0", hash },
+    logs: [{ topics: ["0x887780fab8f526f4289a3b9aee985cf2d7ad7acd9e69d7e62970b8980afa5cfd"] }] });
+  w.nonce.set(w.keys.evm, 1);
+  w.block += t.cfg.nonceDepth + 10;
+  // Stub unrelated network reads, but run the real reconciliation, decision,
+  // and atomic record write.
+  t.facts = async (keys, s) => {
+    const f = { now: w.now };
+    if (!s.pending && s.evmPrior) await t.settlePrior(s, keys, f);
+    if (s.pending && f.receipt === undefined) f.receipt = await t.receipt(s, keys);
+    return f;
+  };
+  await storage.put("treasury.state", state);
+  const path = pending ? "pending replacement" : "between replacements";
+  await t.tick(0);
+  const held = await t.state();
+  ok(held.epochs === 0 && !!(held.pending || held.evmPrior), `${path}: an unidentified payout keeps work in flight`);
+  pruned = true;
+  await storage.put(key, { id: 1, recipients: [addr], updates: { [addr]: "123" } });
+  await t.tick(0);
+  ok((await getBig(storage, "treasury.epoch.1"))?.tx === hash
+    && (await getBig(storage, "treasury.snapshot"))?.[addr] === "123",
+  `${path}: an older payout records its own snapshot`);
 }
 
 {
