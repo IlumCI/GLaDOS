@@ -54,6 +54,12 @@ import { bind, imports } from "../boundary.mjs";
 const JOB_PERIOD_MS = 30_000;
 // `mine::stratum::MAX_LINE`. A longer line is a desynchronised peer.
 const MAX_LINE = 131072;
+// Native miners greet immediately. Allow a batch behind the greeting while
+// the wallet check runs, but keep pending input within one frame's byte budget.
+const GATE_MAX_BYTES = MAX_LINE;
+const GATE_MAX_LINES = 256;
+const GATE_TIMEOUT_MS = 30_000;
+const utf8 = new TextEncoder();
 // The holding gate: a miner must hold GATE_MIN whole GLADOS on chain 4663 to
 // connect. "0" (or unset) turns it off. See `Pool.gate`.
 const GLADOS = "0x3d609ecafc6aa7dba67dd7ad1d10b49c52d57777";
@@ -350,49 +356,78 @@ export class Pool {
     const id = this.core.open(peer);
     this.conns.set(server, id);
 
+    // Lines wait here until the connection has passed the gate, so nothing a
+    // miner sends reaches the core before its greeting has been checked.
+    const gate = { passed: this.gateMin === 0n, checking: false, queue: [], bytes: 0 };
+    const disconnect = () => {
+      if (gateTimer !== undefined) clearTimeout(gateTimer);
+      gate.queue.length = 0;
+      this.drop(server);
+    };
+    const close = (code, reason) => {
+      try { server.close(code, reason); } finally { disconnect(); }
+    };
+    const gateTimer = gate.passed ? undefined : setTimeout(
+      () => close(1008, "greeting deadline exceeded"), GATE_TIMEOUT_MS);
     const deliver = (r) => {
       for (const l of r.log) this.log(l);
       for (const m of r.send) server.send(m);
-      if (r.close) {
-        server.close(1000, "closed by the pool");
-        this.drop(server);
-      }
+      if (r.close) close(1000, "closed by the pool");
       return r.close;
     };
-    // Lines wait here until the connection has passed the gate, so nothing a
-    // miner sends reaches the core before its greeting has been checked.
-    const gate = { passed: this.gateMin === 0n, queue: [] };
     const feed = (line) => deliver(this.core.line(id, line));
     server.addEventListener("message", async (ev) => {
-      const text = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
+      if (!this.conns.has(server)) return;
+      const isText = typeof ev.data === "string";
+      if (!gate.passed) {
+        const remaining = GATE_MAX_BYTES - gate.bytes;
+        // Reject large frames before encoding or decoding them. Count the
+        // entire payload, including whitespace and newlines.
+        const size = isText ? ev.data.length : ev.data.byteLength;
+        const bytes = isText && size <= remaining ? utf8.encode(ev.data).length : size;
+        if (bytes > remaining) {
+          close(1009, "pending greeting too large");
+          return;
+        }
+        gate.bytes += bytes;
+      }
+      const text = isText ? ev.data : new TextDecoder().decode(ev.data);
       if (text.length > MAX_LINE) {
-        server.close(1009, "line too long");
-        this.drop(server);
+        close(1009, "line too long");
         return;
       }
       const lines = text.split("\n").filter((l) => l.trim());
+      if (!gate.passed && gate.queue.length + lines.length > GATE_MAX_LINES) {
+        close(1009, "too many pending greeting lines");
+        return;
+      }
       // What this wallet chose to be paid in, recorded from every greeting,
       // gated or not: the latest hello for an address is its choice. The same
       // greeting names the address this socket is for, so the revenue push
       // knows where to send.
-      for (const l of lines) if (l.includes("glados.hello")) { this.noteReward(l); this.noteConn(server, l); }
+      let hello;
+      for (const l of lines) if (l.includes("glados.hello")) {
+        hello ??= l;
+        this.noteReward(l);
+        this.noteConn(server, l);
+      }
       if (!gate.passed) {
         gate.queue.push(...lines);
         if (gate.checking) return;
-        const hello = gate.queue.find((l) => l.includes("glados.hello"));
         if (!hello) return;
         gate.checking = true;
         const refusal = await this.gate(hello);
+        if (!this.conns.has(server)) return;
         if (refusal) {
           this.log(`[gate] ${peer} refused: ${refusal}`);
           let rid = 1;
           try { rid = JSON.parse(hello).id ?? 1; } catch {}
           try { server.send(JSON.stringify({ id: rid, result: null, error: refusal }) + "\n"); } catch {}
-          server.close(1008, "holding requirement not met");
-          this.drop(server);
+          close(1008, "holding requirement not met");
           return;
         }
         gate.passed = true;
+        clearTimeout(gateTimer);
         const held = gate.queue.splice(0);
         for (const line of held) if (feed(line)) return;
         this.tickUps();
@@ -405,8 +440,8 @@ export class Pool {
       // next alarm, since upstream's job may be replaced before then.
       this.tickUps();
     });
-    server.addEventListener("close", () => this.drop(server));
-    server.addEventListener("error", () => this.drop(server));
+    server.addEventListener("close", disconnect);
+    server.addEventListener("error", disconnect);
 
     for (const u of this.ups) if (!u.running) this.runUp(u);
     this.ctx.waitUntil(this.refreshRates());
