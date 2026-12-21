@@ -339,10 +339,6 @@ const HW_RATE_NUM: usize = 528;
 const HW_RATE_DEN: usize = 532;
 const HW_FIFO: usize = 536;
 
-fn hw_len() -> usize {
-    if abi32() { 604 } else { 608 }
-}
-
 fn load(b: &[u8]) -> Space {
     let mut masks = [[0u32; 8]; 3];
     for (p, m) in masks.iter_mut().enumerate() {
@@ -500,26 +496,70 @@ fn fill_pcm_info(at: u64) {
     put_u32(at, 204, 1); // subdevices_avail
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    None,
+    Read,
+    Write, // reachable(..., true) permits both reads and writes on x86.
+}
+
+/// Linux ALSA UAPI encodings for the layouts handled below (legacy time32
+/// on i386). The encoded direction and the access the handler needs can differ.
+fn ioctl_arg(n: Node, req: u32, compat: bool) -> Option<(usize, Access)> {
+    use Access::{None as NoAccess, Read, Write};
+    let word = if compat { 4 } else { 8 };
+    let nr = req & 0xff;
+    let kind = match n {
+        Node::Control => 0x55,
+        Node::Playback => 0x41,
+    };
+    let (dir, size, access) = match (n, nr) {
+        (Node::Control, 0x00 | 0xd1) => (2, 4, Write), // PVERSION, POWER_STATE
+        (Node::Control, 0x01) => (2, 376, Write), // CARD_INFO
+        (Node::Control, 0x10) => (3, if compat { 72 } else { 80 }, Write), // ELEM_LIST
+        (Node::Control, 0x16) => (3, 4, Write), // SUBSCRIBE_EVENTS
+        (Node::Control, 0x30) => (2, 4, Write), // PCM_NEXT_DEVICE
+        (Node::Control, 0x31) => (3, 288, Write), // PCM_INFO
+        (Node::Control, 0x32) => (1, 4, Read), // PCM_PREFER_SUBDEVICE
+
+        (Node::Playback, 0x00) => (2, 4, Write), // PVERSION
+        (Node::Playback, 0x01) => (2, 288, Write), // INFO
+        (Node::Playback, 0x02..=0x04) => (1, 4, Read), // TSTAMP, TTSTAMP, USER_PVERSION
+        (Node::Playback, 0x10 | 0x11) => (3, if compat { 604 } else { 608 }, Write), // HW_REFINE, HW_PARAMS
+        (Node::Playback, 0x13) => (3, if compat { 104 } else { 136 }, Write), // SW_PARAMS
+        (Node::Playback, 0x20 | 0x24) => {
+            let dir = if nr == 0x20 { 2 } else { 3 };
+            (dir, if compat { 108 } else { 152 }, Write) // STATUS, STATUS_EXT
+        }
+        (Node::Playback, 0x21) => (2, word, Write), // DELAY
+        (Node::Playback, 0x23) => (3, if compat { 132 } else { 136 }, Write), // SYNC_PTR
+        (Node::Playback, 0x45) => (1, 4, NoAccess), // PAUSE takes a value
+        (Node::Playback, 0x46 | 0x49) => (1, word, Write), // REWIND, FORWARD
+        (Node::Playback, 0x50) => (1, 3 * word, Write), // WRITEI_FRAMES writes result
+        (Node::Playback, 0x12 | 0x22 | 0x40..=0x44 | 0x47 | 0x48) => (0, 0, NoAccess),
+        _ => return None,
+    };
+    let expected = (dir << 30) | ((size as u32) << 16) | (kind << 8) | nr;
+    (req == expected).then_some((size, access))
+}
+
 pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
     IOCTLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     LAST.store(req, core::sync::atomic::Ordering::Relaxed);
-    let kind = (req >> 8) & 0xff;
-    let nr = req & 0xff;
-    let size = ((req >> 16) & 0x3fff) as usize;
-    let dir = (req >> 30) & 3;
-    // PAUSE carries its argument as the value itself, not a pointer to one.
-    let by_value = n == Node::Playback && kind == 0x41 && nr == 0x45;
-    if size > 0 && !by_value && !reachable(arg, size, dir & 2 != 0) {
+    // Linux receives cmd as unsigned int, including from native callers.
+    let Some((size, access)) = ioctl_arg(n, req as u32, abi32()) else { return ENOTTY };
+    if access != Access::None && !reachable(arg, size, access == Access::Write) {
         return EFAULT;
     }
-    match (n, kind, nr) {
+    let nr = req & 0xff;
+    match (n, nr) {
         // SNDRV_CTL_IOCTL_PVERSION
-        (Node::Control, 0x55, 0x00) => {
+        (Node::Control, 0x00) => {
             put_u32(arg, 0, 2 << 16 | 7);
             0
         }
         // CARD_INFO
-        (Node::Control, 0x55, 0x01) => {
+        (Node::Control, 0x01) => {
             unsafe { core::ptr::write_bytes(arg as *mut u8, 0, 376) };
             put_str(arg, 8, 16, "GLaDOS");
             put_str(arg, 24, 16, "HDA-Intel");
@@ -529,21 +569,21 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // ELEM_LIST: no elements. offset, space, used, count, pids.
-        (Node::Control, 0x55, 0x10) => {
+        (Node::Control, 0x10) => {
             put_u32(arg, 8, 0);
             put_u32(arg, 12, 0);
             0
         }
         // SUBSCRIBE_EVENTS, PCM_PREFER_SUBDEVICE
-        (Node::Control, 0x55, 0x16) | (Node::Control, 0x55, 0x32) => 0,
+        (Node::Control, 0x16) | (Node::Control, 0x32) => 0,
         // PCM_NEXT_DEVICE: 0 after -1, then none.
-        (Node::Control, 0x55, 0x30) => {
+        (Node::Control, 0x30) => {
             let d = get_u32(arg, 0) as i32;
             put_u32(arg, 0, if d < 0 { 0 } else { u32::MAX });
             0
         }
         // PCM_INFO: playback on device 0 only.
-        (Node::Control, 0x55, 0x31) => {
+        (Node::Control, 0x31) => {
             let (dev, sub, stream) = (get_u32(arg, 0), get_u32(arg, 4), get_u32(arg, 8));
             if dev != 0 || sub != 0 || stream != 0 {
                 return ENOENT;
@@ -552,32 +592,26 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // POWER_STATE
-        (Node::Control, 0x55, 0xd1) => {
-            if size >= 4 {
-                put_u32(arg, 0, 0);
-            }
+        (Node::Control, 0xd1) => {
+            put_u32(arg, 0, 0);
             0
         }
-        (Node::Control, _, _) => ENOTTY,
+        (Node::Control, _) => ENOTTY,
 
         // PVERSION
-        (Node::Playback, 0x41, 0x00) => {
+        (Node::Playback, 0x00) => {
             put_u32(arg, 0, 2 << 16 | 12);
             0
         }
-        (Node::Playback, 0x41, 0x01) => {
+        (Node::Playback, 0x01) => {
             fill_pcm_info(arg);
             0
         }
         // TSTAMP, TTSTAMP, USER_PVERSION
-        (Node::Playback, 0x41, 0x02..=0x04) => 0,
+        (Node::Playback, 0x02..=0x04) => 0,
         // HW_REFINE, HW_PARAMS
-        (Node::Playback, 0x41, 0x10) | (Node::Playback, 0x41, 0x11) => {
-            let len = hw_len();
-            if !reachable(arg, len, true) {
-                return EFAULT;
-            }
-            let b = unsafe { core::slice::from_raw_parts_mut(arg as *mut u8, len) };
+        (Node::Playback, 0x10) | (Node::Playback, 0x11) => {
+            let b = unsafe { core::slice::from_raw_parts_mut(arg as *mut u8, size) };
             let mut s = load(b);
             let Ok(cmask) = s.refine() else { return EINVAL };
             if nr == 0x11 {
@@ -606,7 +640,7 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // HW_FREE
-        (Node::Playback, 0x41, 0x12) => {
+        (Node::Playback, 0x12) => {
             crate::dev::hda::pcm::close();
             PCM.lock_irq().state = OPEN;
             0
@@ -615,7 +649,7 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
         // longs from offset 12 (16 on x86-64): avail_min, xfer_align,
         // start_threshold, stop_threshold, silence_threshold, silence_size,
         // boundary.
-        (Node::Playback, 0x41, 0x13) => {
+        (Node::Playback, 0x13) => {
             let base = if abi32() { 12 } else { 16 };
             let w = if abi32() { 4 } else { 8 };
             let mut p = PCM.lock_irq();
@@ -624,7 +658,7 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // STATUS, STATUS_EXT
-        (Node::Playback, 0x41, 0x20) | (Node::Playback, 0x41, 0x24) => {
+        (Node::Playback, 0x20) | (Node::Playback, 0x24) => {
             unsafe { core::ptr::write_bytes(arg as *mut u8, 0, size) };
             let p = PCM.lock_irq();
             put_u32(arg, 0, p.state);
@@ -636,15 +670,15 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // DELAY
-        (Node::Playback, 0x41, 0x21) => {
+        (Node::Playback, 0x21) => {
             put_ul(arg, 0, queued());
             0
         }
         // HWSYNC
-        (Node::Playback, 0x41, 0x22) => 0,
+        (Node::Playback, 0x22) => 0,
         // SYNC_PTR: flags, then status (state, pad, hw_ptr, ...) and control
         // (appl_ptr, avail_min), each in a 64-byte union.
-        (Node::Playback, 0x41, 0x23) => {
+        (Node::Playback, 0x23) => {
             let (s, c) = if abi32() { (4usize, 68usize) } else { (8, 72) };
             let flags = get_u32(arg, 0);
             let mut p = PCM.lock_irq();
@@ -665,7 +699,7 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // PREPARE, RESET
-        (Node::Playback, 0x41, 0x40) | (Node::Playback, 0x41, 0x41) => {
+        (Node::Playback, 0x40) | (Node::Playback, 0x41) => {
             let mut p = PCM.lock_irq();
             if p.state == OPEN {
                 return EBADFD;
@@ -677,12 +711,12 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // START
-        (Node::Playback, 0x41, 0x42) => {
+        (Node::Playback, 0x42) => {
             PCM.lock_irq().state = RUNNING;
             0
         }
         // DROP: what is queued goes, now.
-        (Node::Playback, 0x41, 0x43) => {
+        (Node::Playback, 0x43) => {
             crate::dev::hda::pcm::close();
             let mut p = PCM.lock_irq();
             if p.state != OPEN {
@@ -691,7 +725,7 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // DRAIN: wait for the ring to empty.
-        (Node::Playback, 0x41, 0x44) => {
+        (Node::Playback, 0x44) => {
             while queued() > 0 {
                 if super::syscall::overran(crate::dev::lapic::ticks()) {
                     unsafe { super::syscall::kill_blocked() }
@@ -703,21 +737,21 @@ pub fn ioctl(n: Node, req: u64, arg: u64, nonblock: bool) -> u64 {
             0
         }
         // PAUSE
-        (Node::Playback, 0x41, 0x45) => {
+        (Node::Playback, 0x45) => {
             let mut p = PCM.lock_irq();
             p.state = if arg != 0 { PAUSED } else { RUNNING };
             0
         }
         // REWIND, FORWARD: nothing can be taken back once it is in the ring.
-        (Node::Playback, 0x41, 0x46) | (Node::Playback, 0x41, 0x49) => {
+        (Node::Playback, 0x46) | (Node::Playback, 0x49) => {
             put_ul(arg, 0, 0);
             0
         }
         // RESUME, XRUN
-        (Node::Playback, 0x41, 0x47) | (Node::Playback, 0x41, 0x48) => 0,
+        (Node::Playback, 0x47) | (Node::Playback, 0x48) => 0,
         // WRITEI_FRAMES: result, buf, frames.
-        (Node::Playback, 0x41, 0x50) => writei(arg, nonblock),
-        (Node::Playback, _, _) => ENOTTY,
+        (Node::Playback, 0x50) => writei(arg, nonblock),
+        (Node::Playback, _) => ENOTTY,
     }
 }
 
@@ -725,6 +759,13 @@ fn writei(arg: u64, nonblock: bool) -> u64 {
     let w = if abi32() { 4 } else { 8 };
     let buf = get_ul(arg, w);
     let frames = get_ul(arg, 2 * w);
+    let Some(bytes) = frames.checked_mul(FRAME).filter(|&len| len <= isize::MAX as u64) else {
+        return EFAULT;
+    };
+    let bytes = bytes as usize;
+    if !reachable(buf, bytes, false) {
+        return EFAULT;
+    }
     {
         let mut p = PCM.lock_irq();
         match p.state {
@@ -735,9 +776,6 @@ fn writei(arg: u64, nonblock: bool) -> u64 {
             return EIO;
         }
         p.state = RUNNING;
-    }
-    if !reachable(buf, (frames * FRAME) as usize, false) {
-        return EFAULT;
     }
     WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut done = 0u64;
@@ -766,6 +804,10 @@ fn writei(arg: u64, nonblock: bool) -> u64 {
             unsafe { super::syscall::kill_blocked() }
         }
         super::syscall::wait_turn();
+        // The wait releases the guest lock; another thread can change either mapping.
+        if !reachable(buf, bytes, false) || !reachable(arg, 3 * w, true) {
+            return EFAULT;
+        }
     }
     if done == 0 && frames > 0 {
         return EAGAIN;
@@ -776,6 +818,18 @@ fn writei(arg: u64, nonblock: bool) -> u64 {
 
 pub fn checks() -> alloc::vec::Vec<(&'static str, bool)> {
     let mut out = alloc::vec::Vec::new();
+    out.push(("ALSA accepts the CARD_INFO encoding on both ABIs",
+        [false, true].into_iter().all(|compat| ioctl_arg(Node::Control, 0x8178_5501, compat) == Some((376, Access::Write)))));
+    out.push(("ALSA rejects a mismatched CARD_INFO encoding",
+        ioctl_arg(Node::Control, 0x8174_5501, false).is_none()));
+    out.push(("ALSA checks SYNC_PTR against the guest ABI",
+        ioctl_arg(Node::Playback, 0xc084_4123, true) == Some((132, Access::Write))
+            && ioctl_arg(Node::Playback, 0xc088_4123, false) == Some((136, Access::Write))
+            && ioctl_arg(Node::Playback, 0xc084_4123, false).is_none()));
+    out.push(("ALSA WRITEI_FRAMES needs a writable result despite its encoded direction",
+        ioctl_arg(Node::Playback, 0x4018_4150, false) == Some((24, Access::Write))));
+    out.push(("ALSA PAUSE still takes a scalar",
+        ioctl_arg(Node::Playback, 0x4004_4145, false) == Some((4, Access::None))));
     let any = || {
         let mut iv = [Interval::any(); 12];
         for v in iv.iter_mut() {
