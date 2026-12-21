@@ -64,6 +64,7 @@ struct Session {
     /// windows last had the focus.
     kbd: u64,
     focused: Option<u64>,
+    focus_epoch: u64,
 }
 
 /// Pointer input the desktop gathered for a window, by window key, waiting
@@ -169,6 +170,7 @@ pub fn pump() {
             sizes: Vec::new(),
             kbd: crate::linux::input::now_at(crate::linux::input::Dev::Keyboard),
             focused: None,
+            focus_epoch: 0,
         });
     }
     if sessions.is_empty() {
@@ -287,45 +289,7 @@ fn turn(s: &mut Session, now: u64, changed: &mut bool) -> bool {
             s.client.input(surf, ev);
         }
     }
-    let focused = windows.iter().find(|(_, f)| f.lock_irq().focused).map(|(k, _)| *k);
-    if focused != s.focused {
-        if let Some(surf) = s.focused.and_then(|k| s.client.surface_of(k)) {
-            s.client.input(surf, super::seat::Input::Focus(false));
-        }
-        if let Some(surf) = focused.and_then(|k| s.client.surface_of(k)) {
-            s.client.input(surf, super::seat::Input::Focus(true));
-        }
-        s.focused = focused;
-        // Keys pressed while somebody else had the focus are not this
-        // window's -- counted from when the focus moved, not from now, or the
-        // keys typed between the two are thrown away (see `mark_focus`).
-        let now = crate::linux::input::now_at(crate::linux::input::Dev::Keyboard);
-        let mark = crate::linux::input::focus_mark();
-        s.kbd = if focused.is_some() && mark > s.kbd && mark <= now { mark } else { now };
-    }
-    // The pointer lock: while it holds, the desktop routes buttons to this
-    // window wherever the cursor is, and motion arrives as relative counts
-    // rather than a position -- a cursor would stop at the screen's edge.
-    match s.client.lock_turn(focused) {
-        Some(key) => {
-            crate::gfx::desk::grab_pointer(key);
-            let (dx, dy) = crate::dev::mouse::take_relative();
-            if dx != 0 || dy != 0 {
-                // The mouse counts y upward; the protocol, downward.
-                s.client.relative_motion(dx, -dy);
-            }
-        }
-        None => crate::gfx::desk::release_pointer_of(&windows.iter().map(|(k, _)| *k).collect::<Vec<_>>()),
-    }
-    if let Some(surf) = focused.and_then(|k| s.client.surface_of(k)) {
-        while let Some(e) = crate::linux::input::next_key(&mut s.kbd) {
-            // EV_KEY, press or release; autorepeat is the client's to do.
-            if e.kind == 1 && e.value != 2 {
-                s.client.input(surf, super::seat::Input::Key { code: e.code as u32, down: e.value == 1 });
-            }
-        }
-        crate::linux::input::note_read(s.kbd);
-    }
+    crate::gfx::desk::try_with_input_focus(|focus| input_turn(s, &windows, focus));
 
     // Answers, as far as the socket has room -- and any descriptors the events
     // carry, attached first so they travel with the bytes that name them.
@@ -344,6 +308,49 @@ fn turn(s: &mut Session, now: u64, changed: &mut bool) -> bool {
         }
     }
     s.client.alive() || !s.outbuf.is_empty()
+}
+
+fn input_turn(s: &mut Session, windows: &[(u64, Shared)], focus: crate::gfx::desk::InputFocus) {
+    let surface = focus.tag.and_then(|key| s.client.surface_of(key));
+    let focused = focus.tag.filter(|_| surface.is_some());
+    if focused != s.focused || (focused.is_some() && s.focus_epoch != focus.epoch) {
+        if let Some(surf) = s.focused.and_then(|key| s.client.surface_of(key)) {
+            s.client.input(surf, super::seat::Input::Focus(false));
+        }
+        // Even if this window regained focus between pumps, the old lock
+        // ended and motion accumulated while away does not belong to it.
+        s.client.lock_turn(None);
+        if let Some(surf) = surface {
+            s.client.input(surf, super::seat::Input::Focus(true));
+            // Keep keys typed after focus moved, even before this pump.
+            s.kbd = s.kbd.max(focus.keyboard_start);
+        }
+        s.focused = focused;
+        s.focus_epoch = focus.epoch;
+    }
+    // The pointer lock: while it holds, the desktop routes buttons to this
+    // window wherever the cursor is, and motion arrives as relative counts
+    // rather than a position -- a cursor would stop at the screen's edge.
+    match s.client.lock_turn(focused) {
+        Some(key) => {
+            crate::gfx::desk::grab_pointer(key);
+            let (dx, dy) = crate::dev::mouse::take_relative();
+            if dx != 0 || dy != 0 {
+                // The mouse counts y upward; the protocol, downward.
+                s.client.relative_motion(dx, -dy);
+            }
+        }
+        None => crate::gfx::desk::release_pointer_of(&windows.iter().map(|(k, _)| *k).collect::<Vec<_>>()),
+    }
+    if let Some(surf) = surface {
+        while let Some(e) = crate::linux::input::next_key(&mut s.kbd) {
+            // EV_KEY, press or release; autorepeat is the client's to do.
+            if e.kind == 1 && e.value != 2 {
+                s.client.input(surf, super::seat::Input::Key { code: e.code as u32, down: e.value == 1 });
+            }
+        }
+        crate::linux::input::note_read(s.kbd);
+    }
 }
 
 fn end(s: Session) {
@@ -434,7 +441,6 @@ impl crate::gfx::DeskApp for Window {
 
     fn draw_in(&self, fb: &crate::gfx::Framebuffer, client: crate::gfx::theme::Rect, _focused: bool) {
         let mut f = self.frame.lock_irq();
-        f.focused = _focused;
         // Painted is shown: the desktop lays this surface into the frame it
         // is composing and presents it before it next looks at a client.
         let fresh = f.presented != f.commits;

@@ -403,7 +403,8 @@ pub struct Desktop {
     /// Back to front. The last visible window is the focused one, so z-order
     /// and focus are the same fact stored once -- two fields would be two
     /// things to keep in agreement, and they would drift.
-    pub windows: Vec<Window>,
+    windows: Vec<Window>,
+    input_focus: InputFocus,
     pub mode: Mode,
     pub hover: Hover,
     /// What has been typed into the Start menu's query row.
@@ -416,6 +417,15 @@ pub struct Desktop {
     pub query: String,
     /// The tiling layout: which windows tile, and how their slots split.
     pub tiles: super::tile::Tree,
+}
+
+/// The last focus transition, recorded under the desktop claim. The epoch
+/// distinguishes losing and regaining the same window between client turns.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InputFocus {
+    pub tag: Option<u64>,
+    pub epoch: u64,
+    pub keyboard_start: u64,
 }
 
 static DESK: Racy<Option<Desktop>> = Racy::new(None);
@@ -727,7 +737,22 @@ pub fn with<R>(f: impl FnOnce(&mut Desktop) -> R) -> Option<R> {
     if claim.took {
         super::render::invalidate();
     }
-    unsafe { (*DESK.get()).as_mut().map(f) }
+    unsafe { (*DESK.get()).as_mut() }.map(|d| {
+        let result = f(d);
+        if d.update_input_focus() {
+            GRAB.store(0, core::sync::atomic::Ordering::Release);
+        }
+        result
+    })
+}
+
+/// Run a Wayland input turn without a focus change interleaving with delivery.
+/// Guest syscalls must not wait for the painter; if busy, try on the next pump.
+pub(crate) fn try_with_input_focus(f: impl FnOnce(InputFocus)) {
+    if let Some(_claim) = Claim::take() {
+        let focus = unsafe { (*DESK.get()).as_ref() }.map(|d| d.input_focus).unwrap_or_default();
+        f(focus);
+    }
 }
 
 /// The system menu, identical for every window. Items a particular window
@@ -943,12 +968,27 @@ impl Desktop {
             .rposition(|w| w.state != WinState::Minimised)
     }
 
+    fn update_input_focus(&mut self) -> bool {
+        let tag = self.focus().and_then(|i| match &self.windows[i].content {
+            Content::App(a) => Some(a.tag()).filter(|&tag| tag != 0),
+            _ => None,
+        });
+        if self.input_focus.tag == tag {
+            return false;
+        }
+        self.input_focus = InputFocus {
+            tag,
+            epoch: self.input_focus.epoch.wrapping_add(1),
+            keyboard_start: crate::linux::input::now_at(crate::linux::input::Dev::Keyboard),
+        };
+        true
+    }
+
     /// Bring a window to the front. Focus follows, because they are the same.
     fn raise(&mut self, i: usize) {
         if i >= self.windows.len() {
             return;
         }
-        crate::linux::input::mark_focus();
         let w = self.windows.remove(i);
         self.windows.push(w);
     }
@@ -994,6 +1034,7 @@ pub fn init() {
     unsafe {
         *DESK.get() = Some(Desktop {
             windows: Vec::new(),
+            input_focus: InputFocus::default(),
             mode: Mode::Normal,
             hover: Hover::None,
             query: String::new(),
@@ -1522,11 +1563,6 @@ pub fn focus_titled(needle: &str) -> bool {
         true
     })
     .unwrap_or(false);
-    // A frame, now. A Wayland client is told it has the focus by the frame
-    // that draws it focused (`sky::server` reads that, not the window list),
-    // and with nothing else changing on screen no frame came: Calc raised by
-    // `colleague` was never told, and every key of the first answer waited
-    // for something unrelated to repaint -- or was dropped.
     super::render::invalidate();
     done
 }
@@ -2040,6 +2076,43 @@ pub fn selftest() -> bool {
         "and this task no longer holds it",
         PAINTER.load(core::sync::atomic::Ordering::Relaxed) != me,
     );
+
+    // Exercise focus with no compositor or client pumps between changes.
+    {
+        struct Tagged(u64);
+        impl super::DeskApp for Tagged {
+            fn draw_in(&self, _: &Framebuffer, _: Rect, _: bool) {}
+            fn key(&mut self, _: u8) -> bool { false }
+            fn press(&mut self, _: Rect, _: i32, _: i32) -> bool { false }
+            fn tag(&self) -> u64 { self.0 }
+        }
+        let tagged = |tag| {
+            let mut w = make_terminal(Rect::new(0, 0, 640, 480));
+            w.content = Content::App(alloc::boxed::Box::new(Tagged(tag)));
+            w
+        };
+        let mut desk = Desktop {
+            windows: alloc::vec![tagged(1), tagged(2)],
+            input_focus: InputFocus::default(),
+            mode: Mode::Normal,
+            hover: Hover::None,
+            query: String::new(),
+            tiles: super::tile::Tree::new(),
+        };
+        desk.update_input_focus();
+        let first = desk.input_focus;
+        claim("the front tagged window owns input before painting", first.tag == Some(2));
+        desk.windows[1].state = WinState::Minimised;
+        desk.update_input_focus();
+        claim("minimising the front window transfers input", desk.input_focus.tag == Some(1));
+        desk.windows[1].state = WinState::Normal;
+        desk.update_input_focus();
+        claim("restoring the same recipient starts a new focus epoch",
+            desk.input_focus.tag == first.tag && desk.input_focus.epoch == first.epoch + 2);
+        desk.windows.clear();
+        desk.update_input_focus();
+        claim("closing all windows revokes input", desk.input_focus.tag.is_none());
+    }
 
     // --- tiling -----------------------------------------------------------
     //

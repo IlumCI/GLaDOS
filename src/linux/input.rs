@@ -152,17 +152,6 @@ pub fn now_at(d: Dev) -> u64 {
     ring(d).head.load(Ordering::Acquire)
 }
 
-/// Where the keyboard ring stood when the desktop last moved the focus.
-///
-/// A Wayland client only learns it has the focus the next time it enters the
-/// kernel, and it starts reading keys from that moment, so that keys typed
-/// for some other window are not delivered to it. Measured from "the next
-/// time it looked", that discarded everything typed between the focus moving
-/// and the client noticing -- which for the typist, raising a window and
-/// typing into it at once, was everything. Measured from the move itself it
-/// discards exactly what it meant to.
-static FOCUS_MARK: AtomicU64 = AtomicU64::new(0);
-
 /// How far the focused window's reader has taken keys from the ring, and
 /// when it last did: what the typist paces itself against (`unread`).
 static READ_AT: AtomicU64 = AtomicU64::new(0);
@@ -181,14 +170,6 @@ pub fn note_read(cursor: u64) {
 pub fn unread() -> (u64, u64) {
     let head = KEYS.head.load(Ordering::Acquire);
     (head.saturating_sub(READ_AT.load(Ordering::Acquire)), READ_TICK.load(Ordering::Acquire))
-}
-
-pub fn mark_focus() {
-    FOCUS_MARK.store(KEYS.head.load(Ordering::Acquire), Ordering::Release);
-}
-
-pub fn focus_mark() -> u64 {
-    FOCUS_MARK.load(Ordering::Acquire)
 }
 
 pub fn pending(d: Dev, cursor: u64) -> bool {
