@@ -497,7 +497,12 @@ def package(p):
             f.write(f"/{MULTIARCH}\n")
     keep = tree_dir(p["root"], f"{MARK.lstrip('/')}/{name}", create=True)
     for s in ["control"] + p["scripts"]:
-        src = regular_file(os.path.join(p["ctl"], s))
+        candidate = os.path.join(p["ctl"], s)
+        ctl_real = os.path.realpath(p["ctl"])
+        src_real = os.path.realpath(candidate)
+        if os.path.commonpath([ctl_real, src_real]) != ctl_real:
+            die(f"refusing path outside control directory: {s}")
+        src = regular_file(src_real)
         shutil.copy(src, output_file(keep, s))
     desc = (c.get("Description", "").split("\n")[0] or name).replace("'", "")
     home = c.get("Homepage", "").replace("'", "")
