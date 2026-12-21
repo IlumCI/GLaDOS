@@ -348,6 +348,15 @@ def arch_name(debname):
 
 # ---- the plan, and the package ---------------------------------------------------
 
+def is_within_dir(base_dir, candidate):
+    base_real = os.path.realpath(base_dir)
+    cand_real = os.path.realpath(candidate)
+    try:
+        return os.path.commonpath([base_real, cand_real]) == base_real
+    except ValueError:
+        return False
+
+
 def plan(deb):
     # Keep extracted paths private until the privileged conversion is done.
     os.makedirs(CACHE, exist_ok=True)
@@ -404,7 +413,10 @@ def plan(deb):
             unmapped.append(" | ".join(group))
         elif got:
             deps.add(got)
-    scripts = [s for s in ("preinst", "postinst", "prerm", "postrm", "config", "triggers") if os.path.lexists(os.path.join(ctl_dir, s))]
+    scripts = [
+        s for s in ("preinst", "postinst", "prerm", "postrm", "config", "triggers")
+        if is_within_dir(ctl_dir, os.path.join(ctl_dir, s)) and os.path.lexists(os.path.join(ctl_dir, s))
+    ]
     return dict(name=name, control=c, work=work, ctl=ctl_dir, root=root, deps=sorted(deps),
                 unmapped=unmapped, missing=missing, from_libs=from_libs, scripts=scripts)
 
