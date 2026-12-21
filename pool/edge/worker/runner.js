@@ -24,8 +24,8 @@
 //   one. A payout the node refused may still be sitting in some other node's
 //   mempool; signing its replacement at the same nonce means at most one of
 //   the two can ever be mined, so a refusal can never become two payouts.
-//   The earlier attempts at that nonce travel with the new one, and whichever
-//   is mined is the one recorded.
+//   Earlier attempts keep their records by hash, and whichever is mined is
+//   the one recorded.
 // - A nonce used by something that is not ours means the transaction waiting
 //   on it can never be mined. It is let go and recorded as an incident; the
 //   next transaction takes the next nonce.
@@ -80,8 +80,8 @@ export const CFG = {
   stuckTxMs: 2 * 3_600_000,
   // A receipt can lag the nonce count on a load-balanced RPC: one node has the
   // block, the node answering receipts does not yet. So a nonce seen used with
-  // no receipt for any of our hashes is given up on only once *both* this long and this
-  // many blocks have passed -- time alone is wrong when blocks stall, blocks
+  // no receipt for a recent attempt is released only after reconciliation and
+  // once *both* this long and this many blocks have passed -- time alone is wrong when blocks stall, blocks
   // alone are wrong when they are 0.1 s apart (4663's, measured) and a lagging
   // node is seconds behind. 3,000 blocks is about five minutes there.
   nonceGraceMs: 15 * 60_000, nonceDepth: 3000,
@@ -114,6 +114,13 @@ export const CFG = {
 };
 
 const big = (x) => BigInt(x);
+const quantity = (n) => "0x" + n.toString(16);
+const isQuantity = (v) => typeof v === "string" && /^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(v);
+// Paid events in GladosPayout and GladosPayout2.
+const PAID_TOPICS = new Set([
+  "0x85a2098d1a50b146f31ea64a817fb7c38ce2defab36461f5221ddaa807f531f2",
+  "0x887780fab8f526f4289a3b9aee985cf2d7ad7acd9e69d7e62970b8980afa5cfd",
+]);
 
 // QuoterV2.quoteExactInput(bytes path, uint256 amountIn) for WETH -> USDG ->
 // the stock, the route GladosPayout2 swaps along.
@@ -342,9 +349,12 @@ export class Treasury {
     // remembering it would adopt the same revert again next tick.)
     if (state.pending && !next.pending && state.pending.chain === "evm" && facts.receipt && facts.receipt.ok === false && !facts.receipt.mined) {
       const p = state.pending;
-      next.evmPrior = { nonce: p.nonce, txs: [...(p.prior || []), { hash: p.hash, kind: p.kind, contract: p.contract, epoch: p.epoch }].slice(-6) };
+      // This is a cache for receipt polling. The records keyed by hash also
+      // cover attempts that age out of the cache.
+      const prior = (p.prior || []).filter((t) => t.hash !== p.hash);
+      next.evmPrior = { nonce: p.nonce, txs: [...prior, { hash: p.hash, kind: p.kind, contract: p.contract, epoch: p.epoch }].slice(-6) };
     }
-    if (state.pending && !next.pending && facts.receipt && facts.receipt.mined) delete next.evmPrior;
+    if (state.pending && !next.pending && (facts.receipt?.mined || facts.receipt?.lost)) delete next.evmPrior;
     if (action.kind === "wait" || action.kind === "note") {
       this.log(action.why);
       await this.save(next);
@@ -465,8 +475,10 @@ export class Treasury {
     f.ethWei = big(ethWei);
 
     await this.watchOrphans(state);
-    if (!state.pending && state.evmPrior) await this.settlePrior(state, keys, f);
-    if (state.pending && f.receipt === undefined) f.receipt = await this.receipt(state, keys);
+    if (!(state.paused && state.paused.until > f.now)) {
+      if (!state.pending && state.evmPrior) await this.settlePrior(state, keys, f);
+      if (state.pending && f.receipt === undefined) f.receipt = await this.receipt(state, keys);
+    }
     if (state.exchange && state.exchange.sent) {
       const x = await this.json(`${CHANGENOW}/exchange/by-id?id=${encodeURIComponent(state.exchange.id)}`, { headers: this.cnHeaders() });
       f.exchangeStatus = x.body && typeof x.body.status === "string" ? x.body.status : undefined;
@@ -507,34 +519,17 @@ export class Treasury {
     const cfg = this.cfg;
     const now = this.now();
     if (p.chain === "evm") {
-      const mine = [p, ...(p.prior || [])];
-      for (const t of mine) {
-        const r = await this.rpc("eth_getTransactionReceipt", [t.hash]);
-        if (r) {
-          if (t !== p) {
-            // An earlier attempt at this nonce is the one the chain kept. Record
-            // what *it* did -- its contract, its epoch -- not the replacement's.
-            this.log(`${t.kind} ${t.hash}, an earlier attempt at nonce ${p.nonce}, is the one mined`);
-            state.pending = { ...p, hash: t.hash, kind: t.kind, contract: t.contract, epoch: t.epoch, prior: [] };
-          }
-          return { ok: r.status === "0x1", mined: true };
+      const result = await this.evmReceipt(state, keys, p, [p, ...(p.prior || [])], now);
+      if (result?.lost) return result;
+      if (result?.attempt) {
+        const t = result.attempt;
+        if (t !== p) {
+          this.log(`${t.kind} ${t.hash}, an earlier attempt at nonce ${p.nonce}, is the one mined`);
+          state.pending = { ...p, hash: t.hash, kind: t.kind, contract: t.contract, epoch: t.epoch, prior: [] };
         }
+        return { ok: result.ok, mined: true };
       }
-      if (p.nonce !== undefined) {
-        const used = Number(await this.rpc("eth_getTransactionCount", [keys.evm, "latest"]));
-        if (used > p.nonce) {
-          const head = Number(await this.rpc("eth_blockNumber", []));
-          if (p.goneAt === undefined) {
-            p.goneAt = now;
-            p.goneBlock = head;
-            await this.save(state);
-          }
-          if (now - p.goneAt > cfg.nonceGraceMs && head - p.goneBlock >= cfg.nonceDepth) {
-            return { lost: `nonce ${p.nonce} was used by a transaction that is none of ours (${mine.map((t) => t.hash).join(", ")}); the key or the record is not what this treasury thinks` };
-          }
-          return null;
-        }
-      }
+      if (result) return null; // consumed, but still being reconciled
       if (p.rejected && now - p.at > cfg.dropAfterMs) return { ok: false };
       if (now - p.at > cfg.stuckTxMs) return { ok: false };
       return null;
@@ -560,32 +555,113 @@ export class Treasury {
   // paid again.
   async settlePrior(state, keys, f) {
     const pr = state.evmPrior;
-    const used = Number(await this.rpc("eth_getTransactionCount", [keys.evm, "latest"]));
-    if (used <= pr.nonce) return;
-    for (const t of pr.txs) {
-      const r = await this.rpc("eth_getTransactionReceipt", [t.hash]);
-      if (r) {
-        this.log(`${t.kind} ${t.hash}, counted failed earlier, was mined after all`);
-        state.pending = { ...t, chain: "evm", nonce: pr.nonce, at: f.now, prior: [] };
-        delete state.evmPrior;
-        f.receipt = { ok: r.status === "0x1", mined: true };
-        return;
-      }
-    }
-    // Used, and no receipt for any of ours: the same patience as for a
-    // pending transaction, then the same letting go.
-    const head = Number(await this.rpc("eth_blockNumber", []));
-    if (pr.goneAt === undefined) {
-      pr.goneAt = f.now;
-      pr.goneBlock = head;
-      await this.save(state);
-    }
-    if (f.now - pr.goneAt > this.cfg.nonceGraceMs && head - pr.goneBlock >= this.cfg.nonceDepth) {
-      this.incident(state, `nonce ${pr.nonce} was used, and by none of the attempts made at it (${pr.txs.map((t) => t.hash).join(", ")}); they can no longer be mined, and the next transaction takes the next nonce`);
+    // An unused nonce needs no receipt polls until a replacement is pending.
+    const result = await this.evmReceipt(state, keys, pr, pr.txs, f.now, true);
+    if (!result) return;
+    if (result.lost) {
+      this.incident(state, result.lost);
       delete state.evmPrior;
       return;
     }
-    throw new Transient(`nonce ${pr.nonce} is used and no receipt for our attempts has arrived yet`);
+    if (result.attempt) {
+      const t = result.attempt;
+      this.log(`${t.kind} ${t.hash}, counted failed earlier, was mined after all`);
+      state.pending = { ...t, chain: "evm", nonce: pr.nonce, at: f.now, prior: [] };
+      delete state.evmPrior;
+      f.receipt = { ok: result.ok, mined: true };
+      return;
+    }
+    throw new Transient(`nonce ${pr.nonce} is used and still being reconciled`);
+  }
+
+  async nonceAt(address, block) {
+    const v = await this.rpc("eth_getTransactionCount", [address, block]);
+    const n = Number(v);
+    if (!isQuantity(v) || !Number.isSafeInteger(n)) throw new Transient("invalid account nonce");
+    return n;
+  }
+
+  async evmReceipt(state, keys, entry, attempts, now, priorOnly = false) {
+    const used = async () => entry.nonce !== undefined && await this.nonceAt(keys.evm, "latest") > entry.nonce;
+    if (priorOnly && !(await used())) return null;
+    for (const attempt of attempts) {
+      const r = await this.rpc("eth_getTransactionReceipt", [attempt.hash]);
+      if (r?.status === "0x0" || r?.status === "0x1") return { attempt, ok: r.status === "0x1" };
+    }
+    if (!priorOnly && !(await used())) return null;
+
+    const v = await this.rpc("eth_blockNumber", []);
+    const head = Number(v);
+    if (!isQuantity(v) || !Number.isSafeInteger(head)) throw new Transient("invalid block height");
+    if (entry.goneAt === undefined) {
+      entry.goneAt = now;
+      entry.goneBlock = head;
+      await this.save(state);
+    }
+    // Locate the consumer while its account state is still available. Keep the
+    // block and hash across ticks; the grace period can outlast RPC state history.
+    if (!entry.consumer) {
+      const consumer = await this.findNonceConsumer(keys.evm, entry.nonce, head);
+      if (!consumer) return {};
+      entry.consumer = consumer;
+      await this.save(state);
+    }
+    const { hash, blockHash, height } = entry.consumer;
+    const r = await this.rpc("eth_getTransactionReceipt", [hash]);
+    if (r?.blockHash !== blockHash || r.transactionHash !== hash
+        || (r.status !== "0x1" && r.status !== "0x0")) {
+      const block = await this.rpc("eth_getBlockByNumber", [quantity(height), false]);
+      if (block?.hash && block.hash !== blockHash) {
+        delete entry.consumer;
+        delete entry.goneAt;
+        delete entry.goneBlock;
+        await this.save(state);
+      }
+      return {};
+    }
+
+    const attempt = attempts.find((t) => t.hash === hash) || await this.storedAttempt(hash);
+    const ok = r.status === "0x1";
+    if (attempt) return { attempt, ok };
+    if (now - entry.goneAt <= this.cfg.nonceGraceMs || head - Math.max(height, entry.goneBlock) < this.cfg.nonceDepth) return {};
+
+    if (ok && (!Array.isArray(r.logs) || r.logs.some((l) => !Array.isArray(l.topics) || PAID_TOPICS.has(l.topics[0])))) {
+      throw new Transient(`nonce ${entry.nonce}: payout effects for ${hash} cannot be reconciled without its attempt record`);
+    }
+    return { lost: `nonce ${entry.nonce} was used by ${hash}, a transaction that is none of ours; it made no treasury payout` };
+  }
+
+  async findNonceConsumer(address, nonce, hi) {
+    const at = (n) => this.nonceAt(address, quantity(n));
+    if (hi < 1 || await at(hi) <= nonce) return null;
+
+    // Find the first block that advanced the nonce. Search backwards from the
+    // recent anchor first: the public RPC does not serve arbitrary old state.
+    let lo = hi;
+    for (let step = 1; lo > 0; step *= 2) {
+      lo = Math.max(0, hi - step);
+      if (await at(lo) <= nonce) break;
+      if (lo === 0) return null;
+    }
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (await at(mid) > nonce) hi = mid;
+      else lo = mid;
+    }
+    const block = await this.rpc("eth_getBlockByNumber", [quantity(hi), true]);
+    const tx = block?.transactions?.find((t) => t.from?.toLowerCase() === address.toLowerCase()
+      && isQuantity(t.nonce) && Number(t.nonce) === nonce);
+    // A nonce increase without a matching sender transaction (for example,
+    // a delegation authorization) is not evidence of an unrelated spend.
+    if (!tx?.hash || !block.hash) throw new Transient(`nonce ${nonce}: canonical consuming transaction not found`);
+    return { hash: tx.hash, blockHash: block.hash, height: hi };
+  }
+
+  async storedAttempt(hash) {
+    const key = `treasury.attempt.${hash}`;
+    const rec = await getBig(this.storage, key);
+    if (rec) return { kind: "pay", hash, epoch: { id: rec.id, key } };
+    return this.storage.get(`treasury.deploy.${hash}`);
   }
 
   // Cumulative work per payout address, summed over every shard. Each shard
@@ -779,7 +855,7 @@ export class Treasury {
     }
 
     if (a.kind === "deploy") {
-      const nonce = Number(await this.rpc("eth_getTransactionCount", [keys.evm, "latest"]));
+      const nonce = next.evmPrior?.nonce ?? await this.nonceAt(keys.evm, "latest");
       const gasPrice = (facts.gasPrice * 125n) / 100n;
       const data = "0x" + payoutArtifact.bytecode + encodeCtor2(WETH, TOKEN, PAIR, RWA.usdg, RWA.v3Factory, RWA.wethUsdgPool);
       const est = await this.estimate({ from: keys.evm, data }, next);
@@ -793,7 +869,7 @@ export class Treasury {
       next.pending = { kind: "deploy", chain: "evm", hash: tx.hash, raw: tx.raw, at: this.now(), nonce,
                        contract: createdAddress(keys.evm, nonce), prior: this.prior(next, nonce) };
       delete next.evmPrior;
-      await this.save(next);
+      await this.save(next, { [`treasury.deploy.${tx.hash}`]: { kind: "deploy", hash: tx.hash, contract: next.pending.contract } });
       await this.broadcast(next);
       return;
     }
@@ -853,7 +929,7 @@ export class Treasury {
 
       let p = await priced(a.value);
       if (!p) { this.log("payout waits: no leg could be priced"); return; }
-      const nonce = Number(await this.rpc("eth_getTransactionCount", [keys.evm, "latest"]));
+      const nonce = next.evmPrior?.nonce ?? await this.nonceAt(keys.evm, "latest");
       const gasPrice = (facts.gasPrice * 125n) / 100n;
       const est = await this.estimate({ from: keys.evm, to: next.contract, data: callData(p), value: "0x" + a.value.toString(16) }, next);
       if (est === null) return;
@@ -873,6 +949,7 @@ export class Treasury {
       }
       const tx = signLegacyTx(keys.evmKey, { nonce, gasPrice, gas: gasLimit, to: next.contract, value, data: callData(p), chainId: CHAIN_ID });
       const id = (next.epochs || 0) + 1;
+      const key = `treasury.attempt.${tx.hash}`;
       // The whole record -- who, in what, why, and the snapshot it moves the
       // ledger to -- is stored under this transaction's own hash, so an earlier
       // attempt that is the one mined is recorded as what it was. Only the
@@ -885,9 +962,11 @@ export class Treasury {
                          legs: g.legs.map((l) => ({ sym: l.sym, eth: l.eth.toString(), minOut: l.minOut.toString() })) })),
                        updates: Object.fromEntries([...e.updates].map(([k, v]) => [k, v.toString()])) };
       next.pending = { kind: "pay", chain: "evm", hash: tx.hash, raw: tx.raw, at: this.now(), nonce,
-                       epoch: { id, key: `treasury.attempt.${tx.hash}` }, prior: this.prior(next, nonce) };
+                       epoch: { id, key }, prior: this.prior(next, nonce) };
       delete next.evmPrior;
-      await this.save(next, chunked(`treasury.attempt.${tx.hash}`, record));
+      // Signing identical bytes again does not replace the accounting
+      // attached to bytes that may already be in another node's mempool.
+      await this.save(next, await this.storage.get(key) === undefined ? chunked(key, record) : {});
       await this.broadcast(next);
       return;
     }
