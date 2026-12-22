@@ -92,7 +92,11 @@ def _strict_loader():
 def load_strict(path):
     """Parse one file the strict way. Raises Duplicate or yaml.YAMLError."""
     with open(path, encoding="utf-8") as f:
-        return yaml.load(f, _strict_loader())
+        loader = _strict_loader()(f)
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
 
 
 def local_uses(doc):

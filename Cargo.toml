@@ -3,6 +3,7 @@ name = "glados"
 version = "1.4.5"
 edition = "2021"
 description = "A from-scratch ring-0 operating system for the MSI MS-16R8"
+license = "MPL-2.0"
 publish = false
 
 # One dependency, for fonts, and the reasons it is allowed are the policy.

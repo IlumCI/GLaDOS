@@ -12,8 +12,10 @@ targets = ["x86_64-unknown-uefi"]
 allow = ["MIT", "Apache-2.0", "Zlib"]
 confidence-threshold = 0.9
 
-# The kernel itself is not published and carries no licence field; it is the
-# thing being protected, not a dependency.
+# The kernel itself is not published and carries `license = "MPL-2.0"` in
+# Cargo.toml. It is still a private package, so cargo-deny skips it rather than
+# checking the project's own licence against the allowlist above -- that list is
+# for dependencies, and MPL must not enter it.
 [licenses.private]
 ignore = true
 

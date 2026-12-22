@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,7 +110,7 @@ PROJECT = [
     ("Development status", "3 - Alpha"),
     ("Environment", "Console, framebuffer"),
     ("Intended audience", "Developers, science/research"),
-    ("Licence", "Other/proprietary, all rights reserved"),
+    ("Licence", "MPL-2.0 (source code)"),
     ("Natural language", "English"),
     ("Operating system", "x86-64 UEFI, bare metal"),
     ("Programming language", "Rust, Python"),
@@ -483,8 +484,9 @@ def footer_html(p, rel):
         '  <p>GLaDOS, Aperture Science and Portal are properties of Valve '
         'Corporation. This project is independent and is not affiliated with, '
         'endorsed by, or connected to Valve in any way.</p>',
-        '  <p>Copyright 2026. All rights reserved. The source is published so '
-        'it can be read; redistribution and derivatives need asking. '
+        '  <p>Copyright 2026 The GLaDOS authors. The source code is licensed '
+        'under the Mozilla Public License 2.0; this site\'s prose and images '
+        'are not, and remain all rights reserved. '
         'What is not ours -- two vendored font crates, two typefaces, Intel\'s '
         'register layouts and Wi-Fi firmware, and the diagrams -- is listed on '
         '%s.</p>' % a(p + "credits.html", "the credits page"),
@@ -988,6 +990,11 @@ def check(releases, fetch=False):
                     bad.append("%s -> %s  (%s)" % (href, why, rl))
                     continue
                 if fetch:
+                    parsed = urllib.parse.urlparse(href)
+                    host = parsed.netloc.lower()
+                    if parsed.scheme != "https" or host not in ("github.com", "www.github.com"):
+                        bad.append("%s -> disallowed external host  (%s)" % (href, rl))
+                        continue
                     try:
                         req = urllib.request.Request(
                             href, headers={"Range": "bytes=0-0",
